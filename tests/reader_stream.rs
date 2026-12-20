@@ -1,6 +1,6 @@
 use std::io::{self, Cursor, Read};
 
-use sbf_tools::{block_ids, calculate_block_crc, SbfBlock, SbfError, SbfReadExt};
+use sbf_tools::{block_ids, calculate_block_crc, SbfBlock, SbfError, SbfHeader, SbfReadExt};
 
 const UNKNOWN_BLOCK_ID: u16 = 8190;
 const TEST_WNC: u16 = 2200;
@@ -59,6 +59,61 @@ fn decode_hex(value: &str) -> Vec<u8> {
         .step_by(2)
         .map(|offset| u8::from_str_radix(&value[offset..offset + 2], 16).unwrap())
         .collect()
+}
+
+#[test]
+fn parse_meas_extra_leaves_the_next_block_intact() {
+    let mut body = [0; 6 + 16];
+    body[0] = 1; // One channel
+    body[1] = 16; // SBLength
+    let extra = build_block(block_ids::MEAS_EXTRA, 3, 1_000, TEST_WNC, &body);
+    let end = build_block(block_ids::END_OF_MEAS, 0, 1_000, TEST_WNC, &[]);
+    let stream = [extra.as_slice(), end.as_slice()].concat();
+
+    let (block, consumed) = SbfBlock::parse(&stream).unwrap();
+    assert!(matches!(block, SbfBlock::MeasExtra(m) if m.num_channels() == 1));
+    assert_eq!(consumed, extra.len());
+
+    let (next, used) = SbfBlock::parse(&stream[consumed..]).unwrap();
+    assert!(matches!(next, SbfBlock::EndOfMeas(_)));
+    assert_eq!(consumed + used, stream.len());
+}
+
+#[test]
+fn parse_scrambled_epoch_preserves_only_its_own_bytes() {
+    let mut body = [0; 6 + 20];
+    body[..6].copy_from_slice(&[1, 20, 12, 0x80, 0, 0]); // CommonFlags: scrambled
+    let epoch = build_block(block_ids::MEAS_EPOCH, 1, 1_000, TEST_WNC, &body);
+    let end = build_block(block_ids::END_OF_MEAS, 0, 1_000, TEST_WNC, &[]);
+    let stream = [epoch.as_slice(), end.as_slice()].concat();
+
+    let (SbfBlock::MeasEpoch(parsed), consumed) = SbfBlock::parse(&stream).unwrap() else {
+        panic!("expected MeasEpoch");
+    };
+    assert_eq!(consumed, epoch.len());
+    assert_eq!(parsed.scrambled_data(), Some(&epoch[2..]));
+}
+
+#[test]
+fn parse_short_header_does_not_read_time_from_next_block() {
+    let mut stream = vec![0x24, 0x40, 0, 0, 0, 0, 8, 0];
+    stream[4..6].copy_from_slice(&UNKNOWN_BLOCK_ID.to_le_bytes());
+    let crc = calculate_block_crc(&stream[4..]);
+    stream[2..4].copy_from_slice(&crc.to_le_bytes());
+    let header = SbfHeader::parse_from_block(&stream).unwrap();
+    stream.extend(build_block(block_ids::END_OF_MEAS, 0, 1_000, TEST_WNC, &[]));
+    assert_eq!(SbfHeader::parse_from_block(&stream).unwrap(), header);
+}
+
+#[test]
+fn parse_rejects_truncated_block_before_dispatch() {
+    let block = build_block(block_ids::END_OF_MEAS, 0, 1_000, TEST_WNC, &[]);
+    let truncated = &block[..block.len() - 1];
+    assert!(matches!(
+        SbfBlock::parse(truncated),
+        Err(SbfError::IncompleteBlock { needed, have })
+            if needed == block.len() && have == truncated.len()
+    ));
 }
 
 #[test]

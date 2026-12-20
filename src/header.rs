@@ -60,8 +60,8 @@ impl SbfHeader {
             return Err(SbfError::InvalidLength(length));
         }
 
-        // Parse TOW and WNc if available (most blocks have these at offset 6-11)
-        let (tow_ms, wnc) = if data.len() >= 12 {
+        // Length includes sync bytes; data starts at the CRC and may span multiple blocks.
+        let (tow_ms, wnc) = if length >= 14 && data.len() >= 12 {
             (
                 u32::from_le_bytes([data[6], data[7], data[8], data[9]]),
                 u16::from_le_bytes([data[10], data[11]]),

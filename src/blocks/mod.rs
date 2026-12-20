@@ -551,13 +551,10 @@ pub enum SbfBlock {
 }
 
 impl SbfBlock {
-    /// Parse a block from complete block data (including sync bytes)
+    /// Parse the first complete block in `data`, starting at the sync bytes.
     ///
-    /// # Arguments
-    /// * `data` - Complete block data starting with sync bytes (0x24 0x40)
-    ///
-    /// # Returns
-    /// Tuple of (parsed block, bytes consumed)
+    /// Returns the block and the number of bytes consumed, including sync bytes.
+    /// Any following blocks can be parsed from `&data[consumed..]`.
     pub fn parse(data: &[u8]) -> SbfResult<(Self, usize)> {
         // Verify sync bytes
         if data.len() < 2 || data[0] != 0x24 || data[1] != 0x40 {
@@ -576,8 +573,8 @@ impl SbfBlock {
             });
         }
 
-        // Data starting from CRC (after sync)
-        let block_data = &data[2..];
+        // Typed parsers expect the CRC through the end of this block only.
+        let block_data = &data[2..total_len];
 
         // Parse based on block ID
         let block = match header.block_id {
