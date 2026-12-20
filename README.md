@@ -342,6 +342,19 @@ measurement. GLONASS carrier frequencies use the frequency number carried by the
 observation. Documented do-not-use values and signals without a known carrier frequency return
 `None` rather than a numeric zero.
 
+Compatibility notes:
+
+- `num_satellites()` returns distinct satellite IDs. Use `n1` for the raw Type1
+  record count, or `num_measurements()` for the decoded signal count.
+- `doppler_raw()` returns the original absolute Doppler for Type1 and the Type1
+  DNU sentinel for Type2. Use `raw()` for Type2 offset fields or
+  `doppler_hz_opt()` for a reconstructed value.
+- Scrambled epochs retain the original bytes after sync via `scrambled_data()`
+  and produce no decoded measurements. GLONASS FDMA reconstruction accepts
+  PolaRx5S slots −7 through +6; the raw field is still available for unsupported
+  slots or DNU. Independent code and Type1 Doppler remain available.
+- The decode example stops on reader errors rather than retrying them forever.
+
 `MeasExtra` is a same-epoch companion, not a replacement for `MeasEpoch`. Use
 `MeasEpochBlock::matching_extra_channel()` to match it by timestamp, antenna, receiver channel,
 and signal number. See `examples/decode_meas_epoch.rs` for complete epoch collection and output.

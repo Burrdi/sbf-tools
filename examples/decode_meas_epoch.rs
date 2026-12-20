@@ -18,21 +18,35 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut current_key: Option<(u16, u32)> = None;
     let mut bundle = EpochBundle::default();
 
-    loop {
-        let block = match reader.read_block() {
-            Ok(Some(block)) => block,
-            Ok(None) => break,
-            Err(error) => {
-                eprintln!("SBF parse error: {error}");
+    while let Some(block) = reader.read_block()? {
+        if let SbfBlock::MeasEpoch(epoch) = &block {
+            if epoch.is_scrambled() {
+                if current_key != epoch.epoch_key() {
+                    emit_bundle(&mut bundle);
+                    current_key = None;
+                }
+                eprintln!(
+                    "Skipping scrambled MeasEpoch (WNc={}, TOW={})",
+                    epoch.wnc(),
+                    epoch.tow_ms()
+                );
                 continue;
             }
-        };
-
+        }
         let key = match &block {
-            SbfBlock::MeasEpoch(value) => Some((value.wnc(), value.tow_ms())),
-            SbfBlock::MeasExtra(value) => Some((value.wnc(), value.tow_ms())),
+            SbfBlock::MeasEpoch(value) => value.epoch_key(),
+            SbfBlock::MeasExtra(value) => value.epoch_key(),
             _ => None,
         };
+        if key.is_none() && matches!(&block, SbfBlock::MeasEpoch(_) | SbfBlock::MeasExtra(_)) {
+            emit_bundle(&mut bundle);
+            current_key = None;
+            if let SbfBlock::MeasEpoch(epoch) = block {
+                bundle.epoch = Some(epoch);
+                emit_bundle(&mut bundle);
+            }
+            continue;
+        }
 
         if let Some(key) = key {
             if current_key.is_some() && current_key != Some(key) {

@@ -283,7 +283,9 @@ fn signal_number(type_field: u8, obs_info: u8) -> u8 {
 
 fn glonass_frequency_number(signal_number: u8, obs_info: u8) -> Option<i8> {
     if (8..=11).contains(&signal_number) {
-        Some(((obs_info >> 3) & 0x1f) as i8 - 8)
+        let field = obs_info >> 3;
+        // Supported PolaRx5S FDMA slots: k = -7..=6. Field zero is DNU.
+        (1..=14).contains(&field).then_some(field as i8 - 8)
     } else {
         None
     }
@@ -397,7 +399,9 @@ pub struct MeasEpochBlock {
     pub common_flags: u8,
     /// Cumulative clock jumps modulo 256 ms (raw field value).
     pub cum_clk_jumps: u8,
-    /// Satellite measurements
+    // Original bytes after sync, including CRC, when marked scrambled.
+    scrambled_data: Option<Vec<u8>>,
+    /// Satellite measurements; empty for scrambled epochs.
     pub measurements: Vec<SatelliteMeasurement>,
 }
 
@@ -417,7 +421,23 @@ impl MeasEpochBlock {
         self.wnc
     }
 
-    /// Get number of satellites with measurements
+    /// Whether the receiver marked this epoch as scrambled.
+    pub fn is_scrambled(&self) -> bool {
+        self.common_flags & 0x80 != 0
+    }
+
+    /// Original scrambled block bytes after the two sync bytes, if present.
+    pub fn scrambled_data(&self) -> Option<&[u8]> {
+        self.scrambled_data.as_deref()
+    }
+
+    /// Timestamp suitable for matching companion records, or None when unavailable.
+    pub fn epoch_key(&self) -> Option<(u16, u32)> {
+        epoch_key(self.wnc, self.tow_ms)
+    }
+
+    /// Count distinct satellites, not Type1 records or signals.
+    /// Use `n1` for the raw Type1 count or `num_measurements()` for signals.
     pub fn num_satellites(&self) -> usize {
         self.measurements
             .iter()
@@ -453,7 +473,10 @@ impl MeasEpochBlock {
         extra: &'a MeasExtraBlock,
         measurement: &SatelliteMeasurement,
     ) -> Option<&'a MeasExtraChannel> {
-        if self.wnc != extra.wnc || self.tow_ms != extra.tow_ms {
+        if self.is_scrambled()
+            || self.epoch_key().is_none()
+            || self.epoch_key() != extra.epoch_key()
+        {
             return None;
         }
 
@@ -462,6 +485,10 @@ impl MeasEpochBlock {
             .iter()
             .find(|channel| channel.matches_measurement(measurement))
     }
+}
+
+fn epoch_key(wnc: u16, tow_ms: u32) -> Option<(u16, u32)> {
+    (wnc != u16::MAX && tow_ms != u32::MAX).then_some((wnc, tow_ms))
 }
 
 impl SbfBlockParse for MeasEpochBlock {
@@ -494,6 +521,20 @@ impl SbfBlockParse for MeasEpochBlock {
         let sb2_length = data[14];
         let common_flags = data[15];
         let cum_clk_jumps = data[16];
+
+        if common_flags & 0x80 != 0 {
+            return Ok(Self {
+                tow_ms: header.tow_ms,
+                wnc: header.wnc,
+                n1,
+                sb1_length,
+                sb2_length,
+                common_flags,
+                cum_clk_jumps,
+                scrambled_data: Some(data.to_vec()),
+                measurements: Vec::new(),
+            });
+        }
 
         if n1 > 0 && sb1_length < 20 {
             return Err(SbfError::ParseError(
@@ -624,7 +665,12 @@ impl SbfBlockParse for MeasEpochBlock {
 
                     let sig_num_2 = signal_number(raw_type2.signal_type, raw_type2.obs_info);
                     let signal_type_2 = SignalType::from_signal_number(sig_num_2);
-                    let frequency_hz_2 = carrier_frequency_hz(signal_type_2, glo_frequency_number);
+                    let freq_nr_2 = if (8..=11).contains(&sig_num_2) {
+                        glo_frequency_number
+                    } else {
+                        None
+                    };
+                    let frequency_hz_2 = carrier_frequency_hz(signal_type_2, freq_nr_2);
                     let pseudorange_m_2 = type2_pseudorange_m(pseudorange_m, &raw_type2);
                     let carrier_phase_cycles_2 = compute_carrier_phase_cycles(
                         pseudorange_m_2,
@@ -643,7 +689,7 @@ impl SbfBlockParse for MeasEpochBlock {
                             rx_channel: raw_type1.rx_channel,
                             antenna_id: raw_type2.signal_type >> 5,
                             signal_number: sig_num_2,
-                            glonass_frequency_number: glo_frequency_number,
+                            glonass_frequency_number: freq_nr_2,
                             pseudorange_m: pseudorange_m_2,
                             carrier_phase_cycles: carrier_phase_cycles_2,
                             doppler_hz: doppler_hz_2,
@@ -668,6 +714,7 @@ impl SbfBlockParse for MeasEpochBlock {
             sb2_length,
             common_flags,
             cum_clk_jumps,
+            scrambled_data: None,
             measurements,
         })
     }
@@ -827,6 +874,11 @@ pub struct MeasExtraBlock {
 }
 
 impl MeasExtraBlock {
+    /// Timestamp suitable for matching companion records, or None when unavailable.
+    pub fn epoch_key(&self) -> Option<(u16, u32)> {
+        epoch_key(self.wnc, self.tow_ms)
+    }
+
     pub fn tow_seconds(&self) -> f64 {
         self.tow_ms as f64 * 0.001
     }
@@ -870,10 +922,29 @@ impl SbfBlockParse for MeasExtraBlock {
         let doppler_var_factor = f32::from_le_bytes(data[14..18].try_into().unwrap());
 
         let sb_length_usize = sb_length as usize;
-        let mut channels = Vec::new();
+        // N is modulo 256. Recover its high bits using the full on-wire Length
+        // (including both sync bytes), as specified in the MeasExtra layout.
+        let wire_len = usize::from(header.length);
+        if wire_len != data.len() + 2 || wire_len % 4 != 0 {
+            return Err(SbfError::ParseError(
+                "MeasExtra wire length mismatch".into(),
+            ));
+        }
+        let raw_count = usize::from(n);
+        let extra_count = (wire_len / sb_length_usize)
+            .checked_sub(raw_count)
+            .ok_or_else(|| SbfError::ParseError("MeasExtra count exceeds block length".into()))?;
+        let count = raw_count + (extra_count / 256) * 256;
+        let end = 18 + count * sb_length_usize;
+        if end > data.len() || data.len() - end > 3 {
+            return Err(SbfError::ParseError(
+                "MeasExtra count/stride mismatch".into(),
+            ));
+        }
+        let mut channels = Vec::with_capacity(count);
         let mut offset = 18;
 
-        for _ in 0..n {
+        for _ in 0..count {
             if offset + sb_length_usize > data.len() {
                 return Err(SbfError::ParseError(
                     "MeasExtra sub-block exceeds block length".into(),
@@ -1324,7 +1395,7 @@ mod tests {
     #[test]
     fn meas_epoch_matches_meas_extra_by_epoch_channel_antenna_and_signal() {
         let measurement = test_measurement(SignalType::L1CA, 160, 0, Some(0.0), 30, true);
-        let epoch = MeasEpochBlock {
+        let mut epoch = MeasEpochBlock {
             tow_ms: 10_000,
             wnc: 2_400,
             n1: 1,
@@ -1332,6 +1403,7 @@ mod tests {
             sb2_length: 12,
             common_flags: 0,
             cum_clk_jumps: 0,
+            scrambled_data: None,
             measurements: vec![measurement],
         };
         let channel = MeasExtraChannel {
@@ -1362,10 +1434,62 @@ mod tests {
             .matching_extra_channel(&extra, &epoch.measurements[0])
             .is_some());
 
-        extra.tow_ms += 1;
-        assert!(epoch
-            .matching_extra_channel(&extra, &epoch.measurements[0])
-            .is_none());
+        for (wnc, tow_ms) in [(2400, u32::MAX), (u16::MAX, 10_000), (u16::MAX, u32::MAX)] {
+            epoch.wnc = wnc;
+            epoch.tow_ms = tow_ms;
+            extra.wnc = wnc;
+            extra.tow_ms = tow_ms;
+            assert!(epoch
+                .matching_extra_channel(&extra, &epoch.measurements[0])
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn scrambled_epoch_keeps_bytes_but_not_observables() {
+        let mut data = vec![0; 38];
+        data[12] = 1;
+        data[15] = 0x80;
+        let header = SbfHeader {
+            crc: 0,
+            block_id: block_ids::MEAS_EPOCH,
+            block_rev: 1,
+            length: 40,
+            tow_ms: 10_000,
+            wnc: 2400,
+        };
+        let epoch = MeasEpochBlock::parse(&header, &data).unwrap();
+        assert!(epoch.is_scrambled());
+        assert_eq!(epoch.scrambled_data(), Some(data.as_slice()));
+        assert!(epoch.measurements.is_empty());
+    }
+
+    #[test]
+    fn meas_extra_count_wraps_and_epoch_keys_reject_dnu() {
+        for count in [0usize, 255, 256, 257] {
+            let wire_len = 20 + count * 16;
+            let mut data = vec![0; wire_len - 2];
+            data[12] = count as u8;
+            data[13] = 16;
+            let header = SbfHeader {
+                crc: 0,
+                block_id: block_ids::MEAS_EXTRA,
+                block_rev: 3,
+                length: wire_len as u16,
+                tow_ms: 0,
+                wnc: 2400,
+            };
+            let block = MeasExtraBlock::parse(&header, &data).unwrap();
+            assert_eq!(block.num_channels(), count);
+            assert_eq!(block.epoch_key(), Some((2400, 0)));
+        }
+        assert_eq!(epoch_key(2400, u32::MAX), None);
+        assert_eq!(epoch_key(u16::MAX, 0), None);
+        assert_eq!(epoch_key(u16::MAX, u32::MAX), None);
+        assert_eq!(glonass_frequency_number(8, 0), None);
+        assert_eq!(glonass_frequency_number(8, 8 << 3), Some(0));
+        assert_eq!(glonass_frequency_number(8, 14 << 3), Some(6));
+        assert_eq!(glonass_frequency_number(8, 15 << 3), None);
     }
 
     #[test]
@@ -1497,7 +1621,7 @@ mod tests {
 
     #[test]
     fn test_meas_extra_parse() {
-        let mut data = vec![0u8; 18 + 14];
+        let mut data = vec![0u8; 18 + 14 + 2];
         data[12] = 1; // N
         data[13] = 14; // SBLength
         data[14..18].copy_from_slice(&1.25_f32.to_le_bytes());
