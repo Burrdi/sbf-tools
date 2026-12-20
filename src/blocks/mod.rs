@@ -380,7 +380,7 @@ pub trait SbfBlockParse: Sized {
 
 /// Parsed SBF block variants.
 ///
-/// This enum is [`non_exhaustive`]: new block types may appear in any minor release.
+/// This enum is `#[non_exhaustive]`: new block types may appear in any minor release.
 /// Code outside this crate that matches on [`SbfBlock`](Self) should include a wildcard
 /// pattern (for example `_ =>` or a catch-all) so it keeps compiling as variants are added.
 #[non_exhaustive]

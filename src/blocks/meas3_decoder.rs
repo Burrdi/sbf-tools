@@ -805,9 +805,8 @@ impl Meas3Decoder {
                     }
                 }
 
-                if cn0_hi_res.is_some() {
-                    slave.cn0_dbhz +=
-                        decode_cn0_hires(cn0_hi_res.unwrap().data.as_slice(), cn0_idx)?;
+                if let Some(hi_res) = cn0_hi_res {
+                    slave.cn0_dbhz += decode_cn0_hires(hi_res.data.as_slice(), cn0_idx)?;
                 }
 
                 current_measurements.push(slave.into_public());
