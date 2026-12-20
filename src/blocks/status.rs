@@ -1646,12 +1646,13 @@ impl SbfBlockParse for BBSamplesBlock {
             ));
         }
 
-        let mut samples = Vec::with_capacity(n);
-        for chunk in data[26..samples_end].chunks_exact(2) {
-            samples.push(BBSample {
-                raw: u16::from_le_bytes(chunk.try_into().unwrap()),
-            });
-        }
+        let (sample_bytes, _) = data[26..samples_end].as_chunks::<2>();
+        let samples = sample_bytes
+            .iter()
+            .map(|&bytes| BBSample {
+                raw: u16::from_le_bytes(bytes),
+            })
+            .collect();
         let tow_delta_s = f32::from_le_bytes(data[samples_end..tow_delta_end].try_into().unwrap());
 
         Ok(Self {
