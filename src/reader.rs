@@ -90,7 +90,11 @@ impl<R: Read> SbfReader<R> {
         }
     }
 
-    /// Enable or disable CRC validation (default: enabled)
+    /// Enable or disable CRC validation (default: enabled).
+    ///
+    /// With validation disabled, typed-parser failures are counted and the
+    /// reader scans for the next sync marker rather than trusting the failed
+    /// candidate's declared length.
     pub fn validate_crc(mut self, validate: bool) -> Self {
         self.validate_crc = validate;
         self
@@ -117,7 +121,10 @@ impl<R: Read> SbfReader<R> {
     ///   never return this and report EOF instead.
     /// - `Err(SbfError::IncompleteBlock { .. })` - the stream ended in the
     ///   middle of a block (a genuinely truncated final block).
-    /// - `Err(e)` - another parse or I/O error.
+    /// - `Err(SbfError::ParseError(_))` - a CRC-validated known block failed
+    ///   typed parsing and was consumed. Read again to continue from its end.
+    ///   Without CRC validation the reader resynchronizes internally instead.
+    /// - `Err(e)` - another error, such as an I/O failure.
     pub fn read_block(&mut self) -> SbfResult<Option<SbfBlock>> {
         loop {
             // Try to find sync bytes in buffer
@@ -164,7 +171,7 @@ impl<R: Read> SbfReader<R> {
                         self.stats.crc_errors += 1;
                         self.stats.bytes_skipped += 1;
                     }
-                    Err(error @ SbfError::ParseError(_)) => {
+                    Err(error @ SbfError::ParseError(_)) if self.validate_crc => {
                         // Header, declared length, and CRC have already been
                         // validated by try_parse_block. Consume this complete
                         // known block and expose the typed-parser failure to the
@@ -176,8 +183,9 @@ impl<R: Read> SbfReader<R> {
                         return Err(error);
                     }
                     Err(_) => {
-                        // Invalid header or another error without a trusted
-                        // complete-block boundary: skip sync and resynchronize.
+                        // Invalid header, unvalidated typed-parser failure, or
+                        // another error without a trusted block boundary:
+                        // advance one byte and scan for the next sync marker.
                         self.buffer.remove(0);
                         self.stats.parse_errors += 1;
                         self.stats.bytes_skipped += 1;

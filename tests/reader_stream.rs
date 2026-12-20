@@ -168,6 +168,37 @@ fn reader_reports_known_block_parse_error_and_resumes_at_next_block() {
 }
 
 #[test]
+fn reader_resumes_after_unsupported_short_record_without_crc_validation() {
+    // Use the same short legacy record and subsequent measurement marker as
+    // the CRC-enabled test. Without CRC validation, retain silent recovery.
+    let short_record = build_block(block_ids::GPS_NAV, 0, 3_000, TEST_WNC, &[]);
+    let short_len = short_record.len() as u64;
+    let mut stream = short_record;
+    stream.extend_from_slice(&build_block(
+        block_ids::END_OF_MEAS,
+        0,
+        3_001,
+        TEST_WNC,
+        &[],
+    ));
+
+    let mut reader = ChunkedReader::new(stream, 5)
+        .sbf_blocks()
+        .validate_crc(false);
+    let parsed = reader.read_block().unwrap().unwrap();
+    let SbfBlock::EndOfMeas(block) = parsed else {
+        panic!("expected EndOfMeas");
+    };
+    assert_eq!(block.tow_ms(), 3_001);
+    assert!(reader.read_block().unwrap().is_none());
+    let stats = reader.stats();
+    assert_eq!(stats.blocks_parsed, 1);
+    assert_eq!(stats.parse_errors, 1);
+    assert_eq!(stats.crc_errors, 0);
+    assert_eq!(stats.bytes_skipped, short_len);
+}
+
+#[test]
 fn repository_gps_nav_fixture_parses_at_its_declared_length() {
     // First GPSNav block from SbfParser/sbf_files/all_blocks_0000.sbf.
     let fixture = decode_hex(concat!(
