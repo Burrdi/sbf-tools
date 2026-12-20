@@ -205,13 +205,16 @@ impl SatelliteMeasurement {
 
     /// Get Doppler in Hz (scaled).
     ///
-    /// Returns `0.0` when the absolute Doppler field is unavailable. Use
+    /// Returns `0.0` when Doppler cannot be decoded. Use
     /// [`Self::doppler_hz_opt`] to distinguish unavailable from a real zero.
     pub fn doppler_hz(&self) -> f64 {
         self.doppler_hz_opt().unwrap_or(0.0)
     }
 
-    /// Get Doppler in Hz (scaled), or `None` when unavailable.
+    /// Absolute Type1 Doppler or reconstructed Type2 Doppler in Hz.
+    ///
+    /// Returns `None` for unavailable values. Type2 reconstruction also requires
+    /// the parent Doppler and both carrier frequencies.
     pub fn doppler_hz_opt(&self) -> Option<f64> {
         self.doppler_hz
     }
@@ -219,7 +222,8 @@ impl SatelliteMeasurement {
     /// Get the raw absolute Type1 Doppler value.
     ///
     /// Type2 carries a Doppler offset instead of an absolute wire value; for
-    /// Type2 this legacy accessor returns the documented Type1 DNU sentinel.
+    /// Type2 this legacy accessor returns `i32::MIN`, even when
+    /// [`Self::doppler_hz_opt`] returns a reconstructed value.
     /// Use [`Self::raw`] to inspect the original Type2 offset fields.
     pub fn doppler_raw(&self) -> i32 {
         match &self.raw {
@@ -431,13 +435,13 @@ impl MeasEpochBlock {
         self.scrambled_data.as_deref()
     }
 
-    /// Timestamp suitable for matching companion records, or None when unavailable.
+    /// `(GPS week, time of week in milliseconds)`, or `None` if either is unavailable.
     pub fn epoch_key(&self) -> Option<(u16, u32)> {
         epoch_key(self.wnc, self.tow_ms)
     }
 
     /// Count distinct satellites, not Type1 records or signals.
-    /// Use `n1` for the raw Type1 count or `num_measurements()` for signals.
+    /// Use [`Self::n1`] for the raw Type1 count or [`Self::num_measurements`] for signals.
     pub fn num_satellites(&self) -> usize {
         self.measurements
             .iter()
@@ -466,8 +470,9 @@ impl MeasEpochBlock {
 
     /// Find the companion MeasExtra channel for a decoded measurement.
     ///
-    /// The epoch timestamp is checked before matching antenna, receiver
-    /// channel, and global SBF signal number.
+    /// Pass a measurement from this epoch. Both timestamps must be available and
+    /// equal, and the antenna, receiver channel and global signal number must match.
+    /// Scrambled epochs never match.
     pub fn matching_extra_channel<'a>(
         &self,
         extra: &'a MeasExtraBlock,
@@ -863,7 +868,7 @@ pub struct MeasExtraBlock {
     tow_ms: u32,
     /// GPS week number
     wnc: u16,
-    /// Number of sub-blocks
+    /// Wire count modulo 256. Use [`Self::num_channels`] for the full count.
     pub n: u8,
     /// Sub-block length
     pub sb_length: u8,
@@ -874,7 +879,7 @@ pub struct MeasExtraBlock {
 }
 
 impl MeasExtraBlock {
-    /// Timestamp suitable for matching companion records, or None when unavailable.
+    /// `(GPS week, time of week in milliseconds)`, or `None` if either is unavailable.
     pub fn epoch_key(&self) -> Option<(u16, u32)> {
         epoch_key(self.wnc, self.tow_ms)
     }

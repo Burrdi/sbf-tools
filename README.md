@@ -5,15 +5,15 @@
 
 Rust parser for Septentrio Binary Format.
 
-This crate reads existing SBF logs and streams, turns the common
-blocks into typed Rust values, and keeps anything it does not understand as raw bytes instead of
-pretending otherwise.
+`sbf-tools` reads SBF files and streams, decodes supported blocks into Rust types, and
+preserves unknown block payloads as raw bytes.
 
 ## Scope
 
 - Reads SBF blocks from any `Read` source.
 - Parses measurement, PVT, attitude, timing, navigation, SBAS, INS, status, and mosaic-era
   support blocks.
+- Decodes `MeasEpoch` observables and matches them to `MeasExtra` channels.
 - Includes a stateful `Meas3Decoder` built from Septentrio's `sbf2asc` sources in RxTools.
 - Keeps unknown block payloads as raw bytes.
 - Parse-only. This crate does not write SBF.
@@ -30,15 +30,30 @@ The Cargo package is `sbf-tools`, and the Rust crate name is `sbf_tools`:
 
 ```toml
 [dependencies]
-sbf_tools = { package = "sbf-tools", version = "0.4.0" }
+sbf_tools = { package = "sbf-tools", version = "0.5.0" }
 ```
 
 With the optional `serde` feature:
 
 ```toml
 [dependencies]
-sbf_tools = { package = "sbf-tools", version = "0.4.0", features = ["serde"] }
+sbf_tools = { package = "sbf-tools", version = "0.5.0", features = ["serde"] }
 ```
+
+## Migrating from 0.4.x
+
+- With CRC validation enabled (the default), `SbfReader` now returns
+  `SbfError::ParseError` when a known block passes CRC but fails decoding.
+  The reader has consumed that block. Code using `block?` will stop at the error;
+  see [Reader API](#reader-api) to continue with the next block.
+- `MeasEpochBlock::num_satellites()` now counts distinct satellite IDs. Use
+  `num_measurements()` for the previous signal count or `n1` for the wire count of Type1 records.
+- For Type2 measurements, `doppler_raw()` now returns `i32::MIN` instead of `0`.
+  Use `doppler_hz_opt()` for reconstructed Doppler or `raw()` for the original offsets.
+- Scrambled `MeasEpoch` blocks have an empty `measurements` list. Check `is_scrambled()`
+  and use `scrambled_data()` to access the original bytes after the sync marker.
+
+See the [changelog](https://github.com/Burrdi/sbf-tools/blob/main/CHANGELOG.md) for other fixes.
 
 ## Quick start
 
@@ -76,42 +91,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Reader API
 
-The main entry point is `SbfReader<R: Read>`. It is both an iterator and a lower-level block
-reader.
+`SbfReader<R: Read>` is an iterator. Use `read_block()` for explicit control over EOF
+and non-blocking input. `SbfReadExt::sbf_blocks()` constructs a reader from any `Read` source.
+
+The quick start stops at the first returned error. To skip a known block that failed
+decoding and continue reading a file, handle `ParseError` separately:
 
 ```rust
 use std::fs::File;
 
-use sbf_tools::{SbfReadExt, SbfReader};
+use sbf_tools::{SbfError, SbfReadExt};
 
-let file = File::open("data.sbf")?;
-
-// Plain reader
-let mut reader = SbfReader::new(file);
-
-// Or through the extension trait
-let file = File::open("data.sbf")?;
-let reader_from_ext = file.sbf_blocks();
-
-// Read block-by-block yourself
-let _ = reader.read_block()?;
-
-// Stats are kept on the reader
-let stats = reader.stats();
-println!("blocks parsed: {}", stats.blocks_parsed);
-println!("crc errors: {}", stats.crc_errors);
-
-// Clear stats if you want to reuse the reader statefully
-reader.reset_stats();
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), SbfError> {
+    let mut reader = File::open("data.sbf")?.sbf_blocks();
+    for result in reader.by_ref() {
+        match result {
+            Ok(block) => println!("{}", block.name()),
+            Err(SbfError::ParseError(message)) => eprintln!("Skipped block: {message}"),
+            Err(error) => return Err(error),
+        }
+    }
+    println!("{:?}", reader.stats());
+    Ok(())
+}
 ```
 
+CRC mismatches are counted and skipped internally. With `.validate_crc(false)`, a typed
+parser failure is counted and the reader scans for the next sync marker without trusting
+the failed block's declared length.
+
+For an in-memory buffer starting at a sync marker, `SbfBlock::parse(data)` returns the
+first block and its length in bytes. Pass `&data[consumed..]` to parse the next block.
+This lower-level API does not check the CRC or scan for sync.
+
 ## Examples
+
+Run these from the repository root, replacing `data.sbf` with your recording.
 
 Count blocks in an SBF file:
 
 ```bash
 cargo run --example read_blocks -- data.sbf
+```
+
+Decode `MeasEpoch` observations with matching `MeasExtra` data:
+
+```bash
+cargo run --example decode_meas_epoch -- data.sbf
 ```
 
 Decode `Meas3` epochs:
@@ -337,27 +363,18 @@ fn inspect(block: &SbfBlock) {
 }
 ```
 
-Type2 pseudorange, carrier phase, and Doppler are reconstructed from their parent Type1
-measurement. GLONASS carrier frequencies use the frequency number carried by the parent Type1
-observation. Documented do-not-use values and signals without a known carrier frequency return
-`None` rather than a numeric zero.
+Type2 measurements use the parent Type1 pseudorange and Doppler to reconstruct absolute
+observations. Carrier phase uses each signal's own pseudorange and wavelength. The optional
+accessors return `None` for do-not-use values or missing inputs.
 
-Compatibility notes:
-
-- `num_satellites()` returns distinct satellite IDs. Use `n1` for the raw Type1
-  record count, or `num_measurements()` for the decoded signal count.
-- `doppler_raw()` returns the original absolute Doppler for Type1 and the Type1
-  DNU sentinel for Type2. Use `raw()` for Type2 offset fields or
-  `doppler_hz_opt()` for a reconstructed value.
-- Scrambled epochs retain the original bytes after sync via `scrambled_data()`
-  and produce no decoded measurements. GLONASS FDMA reconstruction accepts
-  PolaRx5S slots −7 through +6; the raw field is still available for unsupported
-  slots or DNU. Independent code and Type1 Doppler remain available.
-- The decode example stops on reader errors rather than retrying them forever.
+GLONASS FDMA signals use the parent Type1 frequency number (supported slots −7 through +6).
+If the slot is unavailable or unsupported, frequency-dependent values are unavailable, but
+the raw fields, valid pseudoranges and absolute Type1 Doppler remain accessible.
 
 `MeasExtra` is a same-epoch companion, not a replacement for `MeasEpoch`. Use
 `MeasEpochBlock::matching_extra_channel()` to match it by timestamp, antenna, receiver channel,
-and signal number. See `examples/decode_meas_epoch.rs` for complete epoch collection and output.
+and signal number. Missing week or time-of-week values never match. Use `num_channels()`
+for the decoded channel count; the wire field `n` wraps at 256.
 
 ## Meas3
 
@@ -366,22 +383,18 @@ Doppler, lock time, and the companion post-processing and multipath fields, coll
 Meas3 blocks for one epoch and feed them to `Meas3Decoder`.
 
 ```rust
-use sbf_tools::{Meas3BlockSet, Meas3Decoder};
+use sbf_tools::{Meas3BlockSet, Meas3Decoder, SbfError};
 
-let mut decoder = Meas3Decoder::new();
-let mut block_set = Meas3BlockSet::default();
-
-// Insert the matching Meas3 blocks for one TOW / antenna.
-// block_set.insert_block(&block);
-
-let decoded = decoder.decode_block_set(&block_set)?;
-println!(
-    "antenna {}: {} satellites, {} measurements",
-    decoded.antenna_id,
-    decoded.num_satellites(),
-    decoded.num_measurements()
-);
-# Ok::<(), sbf_tools::SbfError>(())
+fn print_epoch(decoder: &mut Meas3Decoder, blocks: &Meas3BlockSet) -> Result<(), SbfError> {
+    let decoded = decoder.decode_block_set(blocks)?;
+    println!(
+        "antenna {}: {} satellites, {} measurements",
+        decoded.antenna_id,
+        decoded.num_satellites(),
+        decoded.num_measurements()
+    );
+    Ok(())
+}
 ```
 
 The public mosaic reference guide does not publish the packed `Meas3` payload layout. The decoder
@@ -464,7 +477,8 @@ but these are the ones you will run into most often:
 - DOP values: `raw * 0.01`, except raw `0` means unavailable in the `DOP` and `PosCart` blocks
 - Azimuth and elevation in visibility/vector blocks: `raw * 0.01` degrees
 - Accuracy and correction age fields in many PVT-related blocks: `raw * 0.01`
-- `MeasEpoch` Doppler: `raw * 0.0001` Hz
+- `MeasEpoch` Type1 Doppler: `raw * 0.0001` Hz. Type2 adds the scaled offset to the
+  parent Doppler multiplied by the Type2-to-Type1 carrier frequency ratio.
 - `MeasEpoch` CN0: `raw * 0.25`, with a `+10 dB` offset for most signals and no offset for
   GPS `L1P/L2P`
 - `Meas3Ranges` CN0: integer dB-Hz, with fractional refinement from `Meas3CN0HiRes`
@@ -480,28 +494,18 @@ The reader surface is intentionally small:
 ```rust
 use std::fs::File;
 
-use sbf_tools::{SbfReadExt, SbfReader};
+use sbf_tools::{SbfError, SbfReader};
 
-let file = File::open("data.sbf")?;
-
-let mut reader = SbfReader::with_capacity(file, 128 * 1024)
-    .validate_crc(false);
-
-while let Some(block) = reader.next() {
-    let _block = block?;
+fn main() -> Result<(), SbfError> {
+    let file = File::open("data.sbf")?;
+    let mut reader = SbfReader::with_capacity(file, 128 * 1024).validate_crc(false);
+    while let Some(block) = reader.read_block()? {
+        println!("{}", block.name());
+    }
+    println!("{:?}", reader.stats());
+    reader.reset_stats();
+    Ok(())
 }
-
-println!("bytes read: {}", reader.stats().bytes_read);
-println!("blocks parsed: {}", reader.stats().blocks_parsed);
-println!("crc errors: {}", reader.stats().crc_errors);
-println!("parse errors: {}", reader.stats().parse_errors);
-println!("bytes skipped: {}", reader.stats().bytes_skipped);
-
-reader.reset_stats();
-
-let file = File::open("data.sbf")?;
-let _same_reader = file.sbf_blocks();
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 What those options mean in practice:
@@ -514,7 +518,8 @@ What those options mean in practice:
 - `read_block()` gives explicit control over each outcome: `Ok(Some(block))` for a parsed block,
   `Ok(None)` at end of stream, `Err(SbfError::WouldBlock)` when a non-blocking source has no data
   yet (retry later; blocking sources report end of stream instead), `Err(SbfError::IncompleteBlock)`
-  for a truncated final block, and other parse errors otherwise.
+  for a truncated final block, and `Err(SbfError::Io(_))` for other I/O failures.
+  Do not retry a truncated file at EOF: the incomplete block remains buffered.
 - The iterator interface is the simplest option for ordinary file and stream processing.
 
 ## Other details worth knowing

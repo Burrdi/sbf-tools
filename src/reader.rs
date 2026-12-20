@@ -27,23 +27,28 @@ enum Fill {
 
 /// SBF block reader
 ///
-/// Reads SBF blocks from any source implementing `Read`.
+/// Reads SBF blocks from any source implementing [`Read`]. The iterator calls
+/// [`Self::read_block`] and yields each block or error until EOF.
+///
+/// CRC mismatches are counted and skipped internally. A known block that passes
+/// CRC but fails decoding produces [`SbfError::ParseError`]. The reader has
+/// already consumed that block, so iteration can continue.
 ///
 /// # Example
 ///
 /// ```no_run
 /// use std::fs::File;
-/// use sbf_tools::SbfReader;
+/// use sbf_tools::{SbfError, SbfReader};
 ///
-/// let file = File::open("data.sbf").unwrap();
-/// let mut reader = SbfReader::new(file);
-///
-/// while let Some(result) = reader.next() {
+/// let file = File::open("data.sbf")?;
+/// for result in SbfReader::new(file) {
 ///     match result {
 ///         Ok(block) => println!("Got block: {}", block.name()),
-///         Err(e) => eprintln!("Error: {}", e),
+///         Err(SbfError::ParseError(message)) => eprintln!("Skipped block: {message}"),
+///         Err(error) => return Err(error),
 ///     }
 /// }
+/// # Ok::<(), SbfError>(())
 /// ```
 pub struct SbfReader<R: Read> {
     inner: R,
@@ -63,9 +68,9 @@ pub struct ReaderStats {
     pub blocks_parsed: u64,
     /// Number of CRC errors
     pub crc_errors: u64,
-    /// Number of parse errors
+    /// Number of parse errors, including failures handled during resynchronization.
     pub parse_errors: u64,
-    /// Bytes skipped looking for sync
+    /// Bytes skipped looking for sync, excluding CRC-validated blocks consumed on error.
     pub bytes_skipped: u64,
 }
 
@@ -120,7 +125,8 @@ impl<R: Read> SbfReader<R> {
     ///   available yet; call again later. Blocking sources (files, `Cursor`)
     ///   never return this and report EOF instead.
     /// - `Err(SbfError::IncompleteBlock { .. })` - the stream ended in the
-    ///   middle of a block (a genuinely truncated final block).
+    ///   middle of a block. The partial block remains buffered; do not retry
+    ///   at EOF unless the source can supply more bytes.
     /// - `Err(SbfError::ParseError(_))` - a CRC-validated known block failed
     ///   typed parsing and was consumed. Read again to continue from its end.
     ///   Without CRC validation the reader resynchronizes internally instead.

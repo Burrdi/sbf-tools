@@ -4,9 +4,10 @@
 //!
 //! ## Features
 //!
-//! - Read SBF blocks from any `Read` source
+//! - Read SBF blocks from any [`std::io::Read`] source with [`SbfReader`]
 //! - Decode measurement, PVT, nav, status, SBAS, INS, and event blocks
-//! - Decode `Meas3` epochs with the stateful `Meas3Decoder`
+//! - Decode [`MeasEpochBlock`] observations and match [`MeasExtraBlock`] channels
+//! - Decode `Meas3` epochs with the stateful [`Meas3Decoder`]
 //! - Keep unknown blocks as raw payloads
 //! - Parse-only API
 //!
@@ -14,30 +15,43 @@
 //!
 //! ```no_run
 //! use std::fs::File;
-//! use sbf_tools::{SbfReader, SbfBlock};
+//! use sbf_tools::{SbfBlock, SbfError, SbfReader};
 //!
-//! let file = File::open("data.sbf").unwrap();
-//! let reader = SbfReader::new(file);
-//!
-//! for result in reader {
-//!     match result {
-//!         Ok(block) => match block {
-//!             SbfBlock::PvtGeodetic(pvt) => {
-//!                 if let (Some(lat), Some(lon)) = (pvt.latitude_deg(), pvt.longitude_deg()) {
-//!                     println!("Position: {:.6}°, {:.6}°", lat, lon);
-//!                 }
+//! let file = File::open("data.sbf")?;
+//! for result in SbfReader::new(file) {
+//!     match result? {
+//!         SbfBlock::PvtGeodetic(pvt) => {
+//!             if let (Some(lat), Some(lon)) = (pvt.latitude_deg(), pvt.longitude_deg()) {
+//!                 println!("Position: {lat:.6}°, {lon:.6}°");
 //!             }
-//!             SbfBlock::Dop(dop) => {
-//!                 println!("PDOP: {:.2}, HDOP: {:.2}", dop.pdop(), dop.hdop());
+//!         }
+//!         SbfBlock::MeasEpoch(epoch) if !epoch.is_scrambled() => {
+//!             for m in &epoch.measurements {
+//!                 println!("{} {} {:?} m", m.sat_id, m.signal_type, m.pseudorange_m());
 //!             }
-//!             _ => {}
-//!         },
-//!         Err(e) => eprintln!("Error: {}", e),
+//!         }
+//!         _ => {}
 //!     }
 //! }
+//! # Ok::<(), SbfError>(())
 //! ```
 //!
-//! See `README.md` and the examples under `examples/` for block counting and `Meas3` decoding.
+//! The example stops at the first returned error. See [`SbfReader::read_block`] for
+//! recovery after a typed parser error and for non-blocking input. For buffers already
+//! aligned to a block boundary, [`SbfBlock::parse`] returns the block and bytes consumed
+//! without checking the CRC.
+//!
+//! ## Measurements
+//!
+//! [`SatelliteMeasurement::raw`] exposes the original Type1 fields or Type2 offsets.
+//! Use [`SatelliteMeasurement::doppler_hz_opt`] for absolute Doppler from either type.
+//! [`MeasEpochBlock::num_satellites`] counts distinct satellites; use
+//! [`MeasEpochBlock::num_measurements`] for the number of decoded signals.
+//! Scrambled epochs retain their [bytes](MeasEpochBlock::scrambled_data) but have
+//! no decoded measurements.
+//!
+//! See the [examples](https://github.com/Burrdi/sbf-tools/tree/main/examples) for
+//! block counting, `MeasEpoch`/`MeasExtra` matching and stateful `Meas3` decoding.
 
 pub mod blocks;
 pub mod crc;
