@@ -5,9 +5,10 @@
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 
-use super::block_ids;
-use super::dnu::{F32_DNU, F64_DNU};
-use super::SbfBlockParse;
+#[cfg(test)]
+use super::dnu::F64_DNU;
+use super::dnu::{f32_or_none, f64_or_none, F32_DNU};
+use super::DecodeFields;
 
 // ============================================================================
 // GEOMT00 Block
@@ -17,6 +18,7 @@ use super::SbfBlockParse;
 ///
 /// SBAS MT00 message (null message / test).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoMt00Block {
     tow_ms: u32,
     wnc: u16,
@@ -36,10 +38,8 @@ impl GeoMt00Block {
     }
 }
 
-impl SbfBlockParse for GeoMt00Block {
-    const BLOCK_ID: u16 = block_ids::GEO_MT00;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoMt00Block {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 13 {
             return Err(SbfError::ParseError("GEOMT00 too short".into()));
         }
@@ -60,6 +60,7 @@ impl SbfBlockParse for GeoMt00Block {
 ///
 /// SBAS MT01 PRN mask assignments.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoPrnMaskBlock {
     tow_ms: u32,
     wnc: u16,
@@ -85,10 +86,8 @@ impl GeoPrnMaskBlock {
     }
 }
 
-impl SbfBlockParse for GeoPrnMaskBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_PRN_MASK;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoPrnMaskBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 16 {
             return Err(SbfError::ParseError("GEOPRNMask too short".into()));
         }
@@ -117,6 +116,7 @@ impl SbfBlockParse for GeoPrnMaskBlock {
 
 /// One fast correction entry in `GEOFastCorr`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoFastCorrEntry {
     /// PRN mask number
     pub prn_mask_no: u8,
@@ -129,11 +129,7 @@ impl GeoFastCorrEntry {
     /// Pseudo-Range Correction in meters.
     /// Returns `None` when do-not-use.
     pub fn prc_m(&self) -> Option<f32> {
-        if self.prc_m == F32_DNU {
-            None
-        } else {
-            Some(self.prc_m)
-        }
+        f32_or_none(self.prc_m)
     }
     pub fn prc_m_raw(&self) -> f32 {
         self.prc_m
@@ -144,6 +140,7 @@ impl GeoFastCorrEntry {
 ///
 /// SBAS MT02-05/24 fast corrections.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoFastCorrBlock {
     tow_ms: u32,
     wnc: u16,
@@ -178,11 +175,9 @@ impl GeoFastCorrBlock {
     }
 }
 
-impl SbfBlockParse for GeoFastCorrBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_FAST_CORR;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 20 {
+impl DecodeFields for GeoFastCorrBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 18 {
             return Err(SbfError::ParseError("GEOFastCorr too short".into()));
         }
 
@@ -204,12 +199,16 @@ impl SbfBlockParse for GeoFastCorrBlock {
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "GeoFastCorr sub-block exceeds declared length".into(),
+                ));
             }
 
             let prn_mask_no = data[offset];
             let udrei = data[offset + 1];
-            let prc_m = f32::from_le_bytes(data[offset + 2..offset + 6].try_into().unwrap());
+            // Published eight-byte records have two reserved bytes before PRC.
+            let prc = offset + if sb_length >= 8 { 4 } else { 2 };
+            let prc_m = f32::from_le_bytes(data[prc..prc + 4].try_into().unwrap());
 
             corrections.push(GeoFastCorrEntry {
                 prn_mask_no,
@@ -242,6 +241,7 @@ impl SbfBlockParse for GeoFastCorrBlock {
 ///
 /// SBAS MT09 navigation message with GEO satellite ephemeris.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoNavBlock {
     tow_ms: u32,
     wnc: u16,
@@ -277,108 +277,62 @@ impl GeoNavBlock {
         self.wnc
     }
     pub fn position_x_m(&self) -> Option<f64> {
-        if self.xg_m == F64_DNU {
-            None
-        } else {
-            Some(self.xg_m)
-        }
+        f64_or_none(self.xg_m)
     }
     pub fn position_y_m(&self) -> Option<f64> {
-        if self.yg_m == F64_DNU {
-            None
-        } else {
-            Some(self.yg_m)
-        }
+        f64_or_none(self.yg_m)
     }
     pub fn position_z_m(&self) -> Option<f64> {
-        if self.zg_m == F64_DNU {
-            None
-        } else {
-            Some(self.zg_m)
-        }
+        f64_or_none(self.zg_m)
     }
     pub fn velocity_x_mps(&self) -> Option<f64> {
-        if self.xgd_mps == F64_DNU {
-            None
-        } else {
-            Some(self.xgd_mps)
-        }
+        f64_or_none(self.xgd_mps)
     }
     pub fn velocity_y_mps(&self) -> Option<f64> {
-        if self.ygd_mps == F64_DNU {
-            None
-        } else {
-            Some(self.ygd_mps)
-        }
+        f64_or_none(self.ygd_mps)
     }
     pub fn velocity_z_mps(&self) -> Option<f64> {
-        if self.zgd_mps == F64_DNU {
-            None
-        } else {
-            Some(self.zgd_mps)
-        }
+        f64_or_none(self.zgd_mps)
     }
     pub fn acceleration_x_mps2(&self) -> Option<f64> {
-        if self.xgdd_mps2 == F64_DNU {
-            None
-        } else {
-            Some(self.xgdd_mps2)
-        }
+        f64_or_none(self.xgdd_mps2)
     }
     pub fn acceleration_y_mps2(&self) -> Option<f64> {
-        if self.ygdd_mps2 == F64_DNU {
-            None
-        } else {
-            Some(self.ygdd_mps2)
-        }
+        f64_or_none(self.ygdd_mps2)
     }
     pub fn acceleration_z_mps2(&self) -> Option<f64> {
-        if self.zgdd_mps2 == F64_DNU {
-            None
-        } else {
-            Some(self.zgdd_mps2)
-        }
+        f64_or_none(self.zgdd_mps2)
     }
     pub fn clock_bias_s(&self) -> Option<f32> {
-        if self.ag_f0_s == F32_DNU {
-            None
-        } else {
-            Some(self.ag_f0_s)
-        }
+        f32_or_none(self.ag_f0_s)
     }
     pub fn clock_drift_sps(&self) -> Option<f32> {
-        if self.ag_f1_sps == F32_DNU {
-            None
-        } else {
-            Some(self.ag_f1_sps)
-        }
+        f32_or_none(self.ag_f1_sps)
     }
 }
 
-impl SbfBlockParse for GeoNavBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_NAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 101;
+impl DecodeFields for GeoNavBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        const MIN_LEN: usize = 102;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEONav too short".into()));
         }
 
         let prn = data[12];
-        let iodn_spare = u16::from_le_bytes([data[13], data[14]]);
-        let ura = u16::from_le_bytes([data[15], data[16]]);
-        let t0 = u32::from_le_bytes([data[17], data[18], data[19], data[20]]);
-        let xg_m = f64::from_le_bytes(data[21..29].try_into().unwrap());
-        let yg_m = f64::from_le_bytes(data[29..37].try_into().unwrap());
-        let zg_m = f64::from_le_bytes(data[37..45].try_into().unwrap());
-        let xgd_mps = f64::from_le_bytes(data[45..53].try_into().unwrap());
-        let ygd_mps = f64::from_le_bytes(data[53..61].try_into().unwrap());
-        let zgd_mps = f64::from_le_bytes(data[61..69].try_into().unwrap());
-        let xgdd_mps2 = f64::from_le_bytes(data[69..77].try_into().unwrap());
-        let ygdd_mps2 = f64::from_le_bytes(data[77..85].try_into().unwrap());
-        let zgdd_mps2 = f64::from_le_bytes(data[85..93].try_into().unwrap());
-        let ag_f0_s = f32::from_le_bytes(data[93..97].try_into().unwrap());
-        let ag_f1_sps = f32::from_le_bytes(data[97..101].try_into().unwrap());
+        let iodn_spare = u16::from_le_bytes([data[14], data[15]]);
+        let ura = u16::from_le_bytes([data[16], data[17]]);
+        let t0 = u32::from_le_bytes([data[18], data[19], data[20], data[21]]);
+        let xg_m = f64::from_le_bytes(data[22..30].try_into().unwrap());
+        let yg_m = f64::from_le_bytes(data[30..38].try_into().unwrap());
+        let zg_m = f64::from_le_bytes(data[38..46].try_into().unwrap());
+        let xgd_mps = f64::from_le_bytes(data[46..54].try_into().unwrap());
+        let ygd_mps = f64::from_le_bytes(data[54..62].try_into().unwrap());
+        let zgd_mps = f64::from_le_bytes(data[62..70].try_into().unwrap());
+        let xgdd_mps2 = f64::from_le_bytes(data[70..78].try_into().unwrap());
+        let ygdd_mps2 = f64::from_le_bytes(data[78..86].try_into().unwrap());
+        let zgdd_mps2 = f64::from_le_bytes(data[86..94].try_into().unwrap());
+        let ag_f0_s = f32::from_le_bytes(data[94..98].try_into().unwrap());
+        let ag_f1_sps = f32::from_le_bytes(data[98..102].try_into().unwrap());
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -410,6 +364,7 @@ impl SbfBlockParse for GeoNavBlock {
 ///
 /// SBAS MT06 integrity information (UDRE indices).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoIntegrityBlock {
     tow_ms: u32,
     wnc: u16,
@@ -418,6 +373,7 @@ pub struct GeoIntegrityBlock {
     /// Issue of Data Fast (4 values)
     pub iodf: [u8; 4],
     /// UDRE indices (51 values)
+    #[cfg_attr(feature = "serde", serde(with = "crate::array_serde"))]
     pub udrei: [u8; 51],
 }
 
@@ -433,20 +389,18 @@ impl GeoIntegrityBlock {
     }
 }
 
-impl SbfBlockParse for GeoIntegrityBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_INTEGRITY;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 68;
+impl DecodeFields for GeoIntegrityBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        const MIN_LEN: usize = 69;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEOIntegrity too short".into()));
         }
 
         let prn = data[12];
         let mut iodf = [0u8; 4];
-        iodf.copy_from_slice(&data[13..17]);
+        iodf.copy_from_slice(&data[14..18]);
         let mut udrei = [0u8; 51];
-        udrei.copy_from_slice(&data[17..68]);
+        udrei.copy_from_slice(&data[18..69]);
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -466,6 +420,7 @@ impl SbfBlockParse for GeoIntegrityBlock {
 ///
 /// SBAS MT17 satellite almanac.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoAlmBlock {
     tow_ms: u32,
     wnc: u16,
@@ -496,68 +451,42 @@ impl GeoAlmBlock {
         self.wnc
     }
     pub fn position_x_m(&self) -> Option<f64> {
-        if self.xg_m == F64_DNU {
-            None
-        } else {
-            Some(self.xg_m)
-        }
+        f64_or_none(self.xg_m)
     }
     pub fn position_y_m(&self) -> Option<f64> {
-        if self.yg_m == F64_DNU {
-            None
-        } else {
-            Some(self.yg_m)
-        }
+        f64_or_none(self.yg_m)
     }
     pub fn position_z_m(&self) -> Option<f64> {
-        if self.zg_m == F64_DNU {
-            None
-        } else {
-            Some(self.zg_m)
-        }
+        f64_or_none(self.zg_m)
     }
     pub fn velocity_x_mps(&self) -> Option<f64> {
-        if self.xgd_mps == F64_DNU {
-            None
-        } else {
-            Some(self.xgd_mps)
-        }
+        f64_or_none(self.xgd_mps)
     }
     pub fn velocity_y_mps(&self) -> Option<f64> {
-        if self.ygd_mps == F64_DNU {
-            None
-        } else {
-            Some(self.ygd_mps)
-        }
+        f64_or_none(self.ygd_mps)
     }
     pub fn velocity_z_mps(&self) -> Option<f64> {
-        if self.zgd_mps == F64_DNU {
-            None
-        } else {
-            Some(self.zgd_mps)
-        }
+        f64_or_none(self.zgd_mps)
     }
 }
 
-impl SbfBlockParse for GeoAlmBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_ALM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 68;
+impl DecodeFields for GeoAlmBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        const MIN_LEN: usize = 70;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEOAlm too short".into()));
         }
 
         let prn = data[12];
-        let data_id = data[13];
-        let health = u16::from_le_bytes([data[14], data[15]]);
-        let t0 = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-        let xg_m = f64::from_le_bytes(data[20..28].try_into().unwrap());
-        let yg_m = f64::from_le_bytes(data[28..36].try_into().unwrap());
-        let zg_m = f64::from_le_bytes(data[36..44].try_into().unwrap());
-        let xgd_mps = f64::from_le_bytes(data[44..52].try_into().unwrap());
-        let ygd_mps = f64::from_le_bytes(data[52..60].try_into().unwrap());
-        let zgd_mps = f64::from_le_bytes(data[60..68].try_into().unwrap());
+        let data_id = data[14];
+        let health = u16::from_le_bytes([data[16], data[17]]);
+        let t0 = u32::from_le_bytes([data[18], data[19], data[20], data[21]]);
+        let xg_m = f64::from_le_bytes(data[22..30].try_into().unwrap());
+        let yg_m = f64::from_le_bytes(data[30..38].try_into().unwrap());
+        let zg_m = f64::from_le_bytes(data[38..46].try_into().unwrap());
+        let xgd_mps = f64::from_le_bytes(data[46..54].try_into().unwrap());
+        let ygd_mps = f64::from_le_bytes(data[54..62].try_into().unwrap());
+        let zgd_mps = f64::from_le_bytes(data[62..70].try_into().unwrap());
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -584,6 +513,7 @@ impl SbfBlockParse for GeoAlmBlock {
 ///
 /// SBAS MT07 fast correction degradation (AI indices per PRN mask).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoFastCorrDegrBlock {
     tow_ms: u32,
     wnc: u16,
@@ -594,6 +524,7 @@ pub struct GeoFastCorrDegrBlock {
     /// System latency (seconds)
     pub t_lat: u8,
     /// Degradation factor indices (51 entries)
+    #[cfg_attr(feature = "serde", serde(with = "crate::array_serde"))]
     pub ai: [u8; 51],
 }
 
@@ -609,10 +540,8 @@ impl GeoFastCorrDegrBlock {
     }
 }
 
-impl SbfBlockParse for GeoFastCorrDegrBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_FAST_CORR_DEGR;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoFastCorrDegrBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_LEN: usize = 66;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEOFastCorrDegr too short".into()));
@@ -643,6 +572,7 @@ impl SbfBlockParse for GeoFastCorrDegrBlock {
 ///
 /// SBAS MT10 degradation factors for integrity bounds.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoDegrFactorsBlock {
     tow_ms: u32,
     wnc: u16,
@@ -677,81 +607,39 @@ impl GeoDegrFactorsBlock {
         self.wnc
     }
     pub fn brrc(&self) -> Option<f64> {
-        if self.brrc == F64_DNU {
-            None
-        } else {
-            Some(self.brrc)
-        }
+        f64_or_none(self.brrc)
     }
     pub fn cltc_lsb(&self) -> Option<f64> {
-        if self.cltc_lsb == F64_DNU {
-            None
-        } else {
-            Some(self.cltc_lsb)
-        }
+        f64_or_none(self.cltc_lsb)
     }
     pub fn cltc_v1(&self) -> Option<f64> {
-        if self.cltc_v1 == F64_DNU {
-            None
-        } else {
-            Some(self.cltc_v1)
-        }
+        f64_or_none(self.cltc_v1)
     }
     pub fn cltc_v0(&self) -> Option<f64> {
-        if self.cltc_v0 == F64_DNU {
-            None
-        } else {
-            Some(self.cltc_v0)
-        }
+        f64_or_none(self.cltc_v0)
     }
     pub fn cgeo_lsb(&self) -> Option<f64> {
-        if self.cgeo_lsb == F64_DNU {
-            None
-        } else {
-            Some(self.cgeo_lsb)
-        }
+        f64_or_none(self.cgeo_lsb)
     }
     pub fn cgeo_v(&self) -> Option<f64> {
-        if self.cgeo_v == F64_DNU {
-            None
-        } else {
-            Some(self.cgeo_v)
-        }
+        f64_or_none(self.cgeo_v)
     }
     pub fn cer(&self) -> Option<f32> {
-        if self.cer == F32_DNU {
-            None
-        } else {
-            Some(self.cer)
-        }
+        f32_or_none(self.cer)
     }
     pub fn ciono_step(&self) -> Option<f64> {
-        if self.ciono_step == F64_DNU {
-            None
-        } else {
-            Some(self.ciono_step)
-        }
+        f64_or_none(self.ciono_step)
     }
     pub fn ciono_ramp(&self) -> Option<f64> {
-        if self.ciono_ramp == F64_DNU {
-            None
-        } else {
-            Some(self.ciono_ramp)
-        }
+        f64_or_none(self.ciono_ramp)
     }
     pub fn ccovariance(&self) -> Option<f64> {
-        if self.ccovariance == F64_DNU {
-            None
-        } else {
-            Some(self.ccovariance)
-        }
+        f64_or_none(self.ccovariance)
     }
 }
 
-impl SbfBlockParse for GeoDegrFactorsBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_DEGR_FACTORS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoDegrFactorsBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_LEN: usize = 107;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEODegrFactors too short".into()));
@@ -805,6 +693,7 @@ impl SbfBlockParse for GeoDegrFactorsBlock {
 
 /// One service region in GEOServiceLevel.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoServiceRegion {
     /// Latitude 1 (degrees)
     pub latitude1: i8,
@@ -822,6 +711,7 @@ pub struct GeoServiceRegion {
 ///
 /// SBAS MT27 service message with service regions.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoServiceLevelBlock {
     tow_ms: u32,
     wnc: u16,
@@ -862,10 +752,8 @@ impl GeoServiceLevelBlock {
     }
 }
 
-impl SbfBlockParse for GeoServiceLevelBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_SERVICE_LEVEL;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoServiceLevelBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_LEN: usize = 22;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEOServiceLevel too short".into()));
@@ -940,6 +828,7 @@ impl SbfBlockParse for GeoServiceLevelBlock {
 ///
 /// SBAS MT12 network time / UTC offset parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoNetworkTimeBlock {
     tow_ms: u32,
     wnc: u16,
@@ -983,10 +872,8 @@ impl GeoNetworkTimeBlock {
     }
 }
 
-impl SbfBlockParse for GeoNetworkTimeBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_NETWORK_TIME;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoNetworkTimeBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_LEN: usize = 42;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEONetworkTime too short".into()));
@@ -1034,6 +921,7 @@ impl SbfBlockParse for GeoNetworkTimeBlock {
 ///
 /// SBAS MT18 ionospheric grid point mask.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoIgpMaskBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1066,10 +954,8 @@ impl GeoIgpMaskBlock {
     }
 }
 
-impl SbfBlockParse for GeoIgpMaskBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_IGP_MASK;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoIgpMaskBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_LEN: usize = 18;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEOIGPMask too short".into()));
@@ -1103,6 +989,7 @@ impl SbfBlockParse for GeoIgpMaskBlock {
 
 /// One long-term correction entry in `GeoLongTermCorrBlock`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoLongTermCorrEntry {
     /// Velocity code present flag
     pub velocity_code: u8,
@@ -1126,60 +1013,28 @@ pub struct GeoLongTermCorrEntry {
 
 impl GeoLongTermCorrEntry {
     pub fn dx_m(&self) -> Option<f32> {
-        if self.dx_m == F32_DNU {
-            None
-        } else {
-            Some(self.dx_m)
-        }
+        f32_or_none(self.dx_m)
     }
     pub fn dy_m(&self) -> Option<f32> {
-        if self.dy_m == F32_DNU {
-            None
-        } else {
-            Some(self.dy_m)
-        }
+        f32_or_none(self.dy_m)
     }
     pub fn dz_m(&self) -> Option<f32> {
-        if self.dz_m == F32_DNU {
-            None
-        } else {
-            Some(self.dz_m)
-        }
+        f32_or_none(self.dz_m)
     }
     pub fn dx_rate_mps(&self) -> Option<f32> {
-        if self.dx_rate_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dx_rate_mps)
-        }
+        f32_or_none(self.dx_rate_mps)
     }
     pub fn dy_rate_mps(&self) -> Option<f32> {
-        if self.dy_rate_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dy_rate_mps)
-        }
+        f32_or_none(self.dy_rate_mps)
     }
     pub fn dz_rate_mps(&self) -> Option<f32> {
-        if self.dz_rate_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dz_rate_mps)
-        }
+        f32_or_none(self.dz_rate_mps)
     }
     pub fn da_f0_s(&self) -> Option<f32> {
-        if self.da_f0_s == F32_DNU {
-            None
-        } else {
-            Some(self.da_f0_s)
-        }
+        f32_or_none(self.da_f0_s)
     }
     pub fn da_f1_sps(&self) -> Option<f32> {
-        if self.da_f1_sps == F32_DNU {
-            None
-        } else {
-            Some(self.da_f1_sps)
-        }
+        f32_or_none(self.da_f1_sps)
     }
 }
 
@@ -1187,6 +1042,7 @@ impl GeoLongTermCorrEntry {
 ///
 /// SBAS MT24/25 long-term satellite error corrections.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoLongTermCorrBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1215,11 +1071,9 @@ impl GeoLongTermCorrBlock {
     }
 }
 
-impl SbfBlockParse for GeoLongTermCorrBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_LONG_TERM_CORR;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 16;
+impl DecodeFields for GeoLongTermCorrBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        const MIN_LEN: usize = 18;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("GEOLongTermCorr too short".into()));
         }
@@ -1235,11 +1089,13 @@ impl SbfBlockParse for GeoLongTermCorrBlock {
         }
 
         let mut corrections = Vec::with_capacity(n);
-        let mut offset = 15;
+        let mut offset = 18;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "GeoLongTermCorr sub-block exceeds declared length".into(),
+                ));
             }
 
             let velocity_code = data[offset];
@@ -1318,6 +1174,7 @@ impl SbfBlockParse for GeoLongTermCorrBlock {
 
 /// One covariance matrix entry in `GeoClockEphCovMatrixBlock`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoClockEphCovMatrixEntry {
     /// PRN mask number
     pub prn_mask_no: u8,
@@ -1338,9 +1195,9 @@ pub struct GeoClockEphCovMatrixEntry {
 }
 
 impl GeoClockEphCovMatrixEntry {
-    /// Scale factor: 2^scale_exp
+    /// SBAS MT28 scale factor, 2 raised to (ScaleExp minus 5).
     pub fn scale_factor(&self) -> f64 {
-        2f64.powi(self.scale_exp as i32)
+        2f64.powi(self.scale_exp as i32 - 5)
     }
 }
 
@@ -1348,6 +1205,7 @@ impl GeoClockEphCovMatrixEntry {
 ///
 /// SBAS MT28 clock-ephemeris covariance matrix.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoClockEphCovMatrixBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1378,11 +1236,9 @@ impl GeoClockEphCovMatrixBlock {
     }
 }
 
-impl SbfBlockParse for GeoClockEphCovMatrixBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_CLOCK_EPH_COV_MATRIX;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 17;
+impl DecodeFields for GeoClockEphCovMatrixBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        const MIN_LEN: usize = 18;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError(
                 "GEOClockEphCovMatrix too short".into(),
@@ -1394,32 +1250,34 @@ impl SbfBlockParse for GeoClockEphCovMatrixBlock {
         let n = data[14] as usize;
         let sb_length = data[15] as usize;
 
-        if sb_length < 22 {
+        if sb_length < 24 {
             return Err(SbfError::ParseError(
                 "GEOClockEphCovMatrix SBLength too small".into(),
             ));
         }
 
         let mut entries = Vec::with_capacity(n);
-        let mut offset = 16;
+        let mut offset = 18;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "GeoClockEphCovMatrix sub-block exceeds declared length".into(),
+                ));
             }
 
             let prn_mask_no = data[offset];
-            let scale_exp = data[offset + 1];
-            let e11 = u16::from_le_bytes([data[offset + 2], data[offset + 3]]);
-            let e22 = u16::from_le_bytes([data[offset + 4], data[offset + 5]]);
-            let e33 = u16::from_le_bytes([data[offset + 6], data[offset + 7]]);
-            let e44 = u16::from_le_bytes([data[offset + 8], data[offset + 9]]);
-            let e12 = i16::from_le_bytes([data[offset + 10], data[offset + 11]]);
-            let e13 = i16::from_le_bytes([data[offset + 12], data[offset + 13]]);
-            let e14 = i16::from_le_bytes([data[offset + 14], data[offset + 15]]);
-            let e23 = i16::from_le_bytes([data[offset + 16], data[offset + 17]]);
-            let e24 = i16::from_le_bytes([data[offset + 18], data[offset + 19]]);
-            let e34 = i16::from_le_bytes([data[offset + 20], data[offset + 21]]);
+            let scale_exp = data[offset + 3];
+            let e11 = u16::from_le_bytes([data[offset + 4], data[offset + 5]]);
+            let e22 = u16::from_le_bytes([data[offset + 6], data[offset + 7]]);
+            let e33 = u16::from_le_bytes([data[offset + 8], data[offset + 9]]);
+            let e44 = u16::from_le_bytes([data[offset + 10], data[offset + 11]]);
+            let e12 = i16::from_le_bytes([data[offset + 12], data[offset + 13]]);
+            let e13 = i16::from_le_bytes([data[offset + 14], data[offset + 15]]);
+            let e14 = i16::from_le_bytes([data[offset + 16], data[offset + 17]]);
+            let e23 = i16::from_le_bytes([data[offset + 18], data[offset + 19]]);
+            let e24 = i16::from_le_bytes([data[offset + 20], data[offset + 21]]);
+            let e34 = i16::from_le_bytes([data[offset + 22], data[offset + 23]]);
 
             entries.push(GeoClockEphCovMatrixEntry {
                 prn_mask_no,
@@ -1455,13 +1313,14 @@ impl SbfBlockParse for GeoClockEphCovMatrixBlock {
 mod tests {
     use super::*;
     use crate::header::SbfHeader;
+    use crate::SbfBlockParse;
 
-    fn header_for(block_id: u16, tow_ms: u32, wnc: u16) -> SbfHeader {
+    fn header_for(block_id: u16, data_len: usize, tow_ms: u32, wnc: u16) -> SbfHeader {
         SbfHeader {
             crc: 0,
             block_id,
             block_rev: 0,
-            length: 32,
+            length: (data_len + 2) as u16,
             tow_ms,
             wnc,
         }
@@ -1469,8 +1328,8 @@ mod tests {
 
     #[test]
     fn test_geo_mt00_parse() {
-        let header = header_for(5925, 1000, 2200);
         let mut data = vec![0u8; 13];
+        let header = header_for(5925, data.len(), 1000, 2200);
         data[12] = 131; // PRN 131
 
         let block = GeoMt00Block::parse(&header, &data).unwrap();
@@ -1481,15 +1340,15 @@ mod tests {
 
     #[test]
     fn test_geo_mt00_too_short() {
-        let header = header_for(5925, 0, 0);
         let data = [0u8; 10];
+        let header = header_for(5925, data.len(), 0, 0);
         assert!(GeoMt00Block::parse(&header, &data).is_err());
     }
 
     #[test]
     fn test_geo_prn_mask_parse() {
-        let header = header_for(5926, 2000, 2100);
         let mut data = vec![0u8; 20];
+        let header = header_for(5926, data.len(), 2000, 2100);
         data[12] = 120;
         data[13] = 5;
         data[14] = 3; // NbrPRNs = 3
@@ -1506,8 +1365,8 @@ mod tests {
 
     #[test]
     fn test_geo_fast_corr_parse() {
-        let header = header_for(5927, 3000, 2000);
         let mut data = vec![0u8; 30];
+        let header = header_for(5927, data.len(), 3000, 2000);
         data[12] = 124;
         data[13] = 2; // MT
         data[14] = 1;
@@ -1530,8 +1389,8 @@ mod tests {
 
     #[test]
     fn test_geo_fast_corr_dnu() {
-        let header = header_for(5927, 0, 0);
         let mut data = vec![0u8; 30];
+        let header = header_for(5927, data.len(), 0, 0);
         data[16] = 1;
         data[17] = 6;
         data[20..24].copy_from_slice(&F32_DNU.to_le_bytes());
@@ -1542,17 +1401,17 @@ mod tests {
 
     #[test]
     fn test_geo_nav_parse() {
-        let header = header_for(5896, 5000, 2200);
-        let mut data = vec![0u8; 101];
+        let mut data = vec![0u8; 102];
+        let header = header_for(5896, data.len(), 5000, 2200);
         data[12] = 124;
-        data[13..15].copy_from_slice(&1u16.to_le_bytes());
-        data[15..17].copy_from_slice(&2u16.to_le_bytes());
-        data[17..21].copy_from_slice(&100u32.to_le_bytes());
-        data[21..29].copy_from_slice(&12345678.0_f64.to_le_bytes());
-        data[29..37].copy_from_slice(&23456789.0_f64.to_le_bytes());
-        data[37..45].copy_from_slice(&34567890.0_f64.to_le_bytes());
-        data[93..97].copy_from_slice(&0.0001_f32.to_le_bytes());
-        data[97..101].copy_from_slice(&0.00001_f32.to_le_bytes());
+        data[14..16].copy_from_slice(&1u16.to_le_bytes());
+        data[16..18].copy_from_slice(&2u16.to_le_bytes());
+        data[18..22].copy_from_slice(&100u32.to_le_bytes());
+        data[22..30].copy_from_slice(&12345678.0_f64.to_le_bytes());
+        data[30..38].copy_from_slice(&23456789.0_f64.to_le_bytes());
+        data[38..46].copy_from_slice(&34567890.0_f64.to_le_bytes());
+        data[94..98].copy_from_slice(&0.0001_f32.to_le_bytes());
+        data[98..102].copy_from_slice(&0.00001_f32.to_le_bytes());
 
         let block = GeoNavBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 5.0);
@@ -1565,10 +1424,10 @@ mod tests {
 
     #[test]
     fn test_geo_nav_dnu() {
-        let header = header_for(5896, 0, 0);
-        let mut data = vec![0u8; 101];
-        data[21..29].copy_from_slice(&F64_DNU.to_le_bytes());
-        data[93..97].copy_from_slice(&F32_DNU.to_le_bytes());
+        let mut data = vec![0u8; 102];
+        let header = header_for(5896, data.len(), 0, 0);
+        data[22..30].copy_from_slice(&F64_DNU.to_le_bytes());
+        data[94..98].copy_from_slice(&F32_DNU.to_le_bytes());
 
         let block = GeoNavBlock::parse(&header, &data).unwrap();
         assert!(block.position_x_m().is_none());
@@ -1577,11 +1436,11 @@ mod tests {
 
     #[test]
     fn test_geo_integrity_parse() {
-        let header = header_for(5928, 1000, 2100);
-        let mut data = vec![0u8; 68];
+        let mut data = vec![0u8; 69];
+        let header = header_for(5928, data.len(), 1000, 2100);
         data[12] = 120;
-        data[13..17].copy_from_slice(&[1, 2, 3, 4]);
-        data[17..68].fill(5);
+        data[14..18].copy_from_slice(&[1, 2, 3, 4]);
+        data[18..69].fill(5);
 
         let block = GeoIntegrityBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 1.0);
@@ -1592,15 +1451,15 @@ mod tests {
 
     #[test]
     fn test_geo_alm_parse() {
-        let header = header_for(5897, 2000, 2050);
-        let mut data = vec![0u8; 68];
+        let mut data = vec![0u8; 70];
+        let header = header_for(5897, data.len(), 2000, 2050);
         data[12] = 131;
-        data[13] = 1;
-        data[14..16].copy_from_slice(&0u16.to_le_bytes());
-        data[16..20].copy_from_slice(&500u32.to_le_bytes());
-        data[20..28].copy_from_slice(&1e7_f64.to_le_bytes());
-        data[28..36].copy_from_slice(&2e7_f64.to_le_bytes());
-        data[36..44].copy_from_slice(&3e7_f64.to_le_bytes());
+        data[14] = 1;
+        data[16..18].copy_from_slice(&0u16.to_le_bytes());
+        data[18..22].copy_from_slice(&500u32.to_le_bytes());
+        data[22..30].copy_from_slice(&1e7_f64.to_le_bytes());
+        data[30..38].copy_from_slice(&2e7_f64.to_le_bytes());
+        data[38..46].copy_from_slice(&3e7_f64.to_le_bytes());
 
         let block = GeoAlmBlock::parse(&header, &data).unwrap();
         assert_eq!(block.prn, 131);
@@ -1611,8 +1470,8 @@ mod tests {
 
     #[test]
     fn test_geo_network_time_parse() {
-        let header = header_for(5918, 3000, 2000);
         let mut data = vec![0u8; 42];
+        let header = header_for(5918, data.len(), 3000, 2000);
         data[12] = 124;
         data[13..17].copy_from_slice(&0.0001_f32.to_le_bytes());
         data[17..25].copy_from_slice(&0.5_f64.to_le_bytes());
@@ -1630,8 +1489,8 @@ mod tests {
 
     #[test]
     fn test_geo_fast_corr_degr_parse() {
-        let header = header_for(5929, 1000, 2200);
         let mut data = vec![0u8; 66];
+        let header = header_for(5929, data.len(), 1000, 2200);
         data[12] = 124;
         data[13] = 3;
         data[14] = 5;
@@ -1648,15 +1507,15 @@ mod tests {
 
     #[test]
     fn test_geo_fast_corr_degr_too_short() {
-        let header = header_for(5929, 0, 0);
         let data = vec![0u8; 50];
+        let header = header_for(5929, data.len(), 0, 0);
         assert!(GeoFastCorrDegrBlock::parse(&header, &data).is_err());
     }
 
     #[test]
     fn test_geo_degr_factors_parse() {
-        let header = header_for(5930, 2000, 2100);
         let mut data = vec![0u8; 107];
+        let header = header_for(5930, data.len(), 2000, 2100);
         data[12] = 120;
         data[13..21].copy_from_slice(&1.5_f64.to_le_bytes());
         data[21..29].copy_from_slice(&0.125_f64.to_le_bytes());
@@ -1674,8 +1533,8 @@ mod tests {
 
     #[test]
     fn test_geo_degr_factors_dnu() {
-        let header = header_for(5930, 0, 0);
         let mut data = vec![0u8; 107];
+        let header = header_for(5930, data.len(), 0, 0);
         data[13..21].copy_from_slice(&F64_DNU.to_le_bytes());
         data[73..77].copy_from_slice(&F32_DNU.to_le_bytes());
 
@@ -1686,8 +1545,8 @@ mod tests {
 
     #[test]
     fn test_geo_service_level_parse() {
-        let header = header_for(5917, 3000, 2000);
         let mut data = vec![0u8; 29];
+        let header = header_for(5917, data.len(), 3000, 2000);
         data[12] = 124;
         data[13] = 0xff; // Reserved; must not shift IODS.
         data[14] = 1;
@@ -1717,15 +1576,15 @@ mod tests {
 
     #[test]
     fn test_geo_service_level_too_short() {
-        let header = header_for(5917, 0, 0);
         let data = vec![0u8; 15];
+        let header = header_for(5917, data.len(), 0, 0);
         assert!(GeoServiceLevelBlock::parse(&header, &data).is_err());
     }
 
     #[test]
     fn test_geo_service_level_truncated_regions() {
-        let header = header_for(5917, 0, 0);
         let mut data = vec![0u8; 29];
+        let header = header_for(5917, data.len(), 0, 0);
         data[20] = 2;
         data[21] = 7;
         assert!(GeoServiceLevelBlock::parse(&header, &data).is_err());
@@ -1733,8 +1592,8 @@ mod tests {
 
     #[test]
     fn test_geo_igp_mask_parse() {
-        let header = header_for(5931, 5000, 2100);
         let mut data = vec![0u8; 22];
+        let header = header_for(5931, data.len(), 5000, 2100);
         data[12] = 124;
         data[13] = 1;
         data[14] = 0;
@@ -1760,31 +1619,31 @@ mod tests {
 
     #[test]
     fn test_geo_igp_mask_too_short() {
-        let header = header_for(5931, 0, 0);
         let data = vec![0u8; 15];
+        let header = header_for(5931, data.len(), 0, 0);
         assert!(GeoIgpMaskBlock::parse(&header, &data).is_err());
     }
 
     #[test]
     fn test_geo_long_term_corr_parse() {
-        let header = header_for(5932, 1000, 2200);
-        let mut data = vec![0u8; 56];
+        let mut data = vec![0u8; 58];
+        let header = header_for(5932, data.len(), 1000, 2200);
         data[12] = 131;
         data[13] = 1;
         data[14] = 40;
-        data[15] = 1;
-        data[16] = 2;
-        data[17] = 3;
-        data[18] = 4;
-        data[19..23].copy_from_slice(&(1.5f32).to_le_bytes());
-        data[23..27].copy_from_slice(&(2.5f32).to_le_bytes());
-        data[27..31].copy_from_slice(&(3.5f32).to_le_bytes());
-        data[31..35].copy_from_slice(&(0.1f32).to_le_bytes());
-        data[35..39].copy_from_slice(&(0.2f32).to_le_bytes());
-        data[39..43].copy_from_slice(&(0.3f32).to_le_bytes());
-        data[43..47].copy_from_slice(&(1e-6f32).to_le_bytes());
-        data[47..51].copy_from_slice(&(1e-10f32).to_le_bytes());
-        data[51..55].copy_from_slice(&86400u32.to_le_bytes());
+        data[18] = 1;
+        data[19] = 2;
+        data[20] = 3;
+        data[21] = 4;
+        data[22..26].copy_from_slice(&(1.5f32).to_le_bytes());
+        data[26..30].copy_from_slice(&(2.5f32).to_le_bytes());
+        data[30..34].copy_from_slice(&(3.5f32).to_le_bytes());
+        data[34..38].copy_from_slice(&(0.1f32).to_le_bytes());
+        data[38..42].copy_from_slice(&(0.2f32).to_le_bytes());
+        data[42..46].copy_from_slice(&(0.3f32).to_le_bytes());
+        data[46..50].copy_from_slice(&(1e-6f32).to_le_bytes());
+        data[50..54].copy_from_slice(&(1e-10f32).to_le_bytes());
+        data[54..58].copy_from_slice(&86400u32.to_le_bytes());
 
         let block = GeoLongTermCorrBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 1.0);
@@ -1801,13 +1660,13 @@ mod tests {
 
     #[test]
     fn test_geo_long_term_corr_dnu() {
-        let header = header_for(5932, 0, 0);
-        let mut data = vec![0u8; 56];
+        let mut data = vec![0u8; 58];
+        let header = header_for(5932, data.len(), 0, 0);
         data[13] = 1;
         data[14] = 40;
-        data[19..23].copy_from_slice(&F32_DNU.to_le_bytes());
-        data[23..27].copy_from_slice(&F32_DNU.to_le_bytes());
-        data[27..31].copy_from_slice(&F32_DNU.to_le_bytes());
+        data[22..26].copy_from_slice(&F32_DNU.to_le_bytes());
+        data[26..30].copy_from_slice(&F32_DNU.to_le_bytes());
+        data[30..34].copy_from_slice(&F32_DNU.to_le_bytes());
 
         let block = GeoLongTermCorrBlock::parse(&header, &data).unwrap();
         assert!(block.corrections[0].dx_m().is_none());
@@ -1817,24 +1676,24 @@ mod tests {
 
     #[test]
     fn test_geo_clock_eph_cov_matrix_parse() {
-        let header = header_for(5934, 2000, 100);
-        let mut data = vec![0u8; 40];
+        let mut data = vec![0u8; 42];
+        let header = header_for(5934, data.len(), 2000, 100);
         data[12] = 120;
         data[13] = 7;
         data[14] = 1;
-        data[15] = 22;
-        data[16] = 1;
-        data[17] = 3;
-        data[18..20].copy_from_slice(&100u16.to_le_bytes());
-        data[20..22].copy_from_slice(&200u16.to_le_bytes());
-        data[22..24].copy_from_slice(&300u16.to_le_bytes());
-        data[24..26].copy_from_slice(&400u16.to_le_bytes());
-        data[26..28].copy_from_slice(&(-10i16).to_le_bytes());
-        data[28..30].copy_from_slice(&(-20i16).to_le_bytes());
-        data[30..32].copy_from_slice(&(-30i16).to_le_bytes());
-        data[32..34].copy_from_slice(&(-40i16).to_le_bytes());
-        data[34..36].copy_from_slice(&(-50i16).to_le_bytes());
-        data[36..38].copy_from_slice(&(-60i16).to_le_bytes());
+        data[15] = 24;
+        data[18] = 1;
+        data[21] = 3;
+        data[22..24].copy_from_slice(&100u16.to_le_bytes());
+        data[24..26].copy_from_slice(&200u16.to_le_bytes());
+        data[26..28].copy_from_slice(&300u16.to_le_bytes());
+        data[28..30].copy_from_slice(&400u16.to_le_bytes());
+        data[30..32].copy_from_slice(&(-10i16).to_le_bytes());
+        data[32..34].copy_from_slice(&(-20i16).to_le_bytes());
+        data[34..36].copy_from_slice(&(-30i16).to_le_bytes());
+        data[36..38].copy_from_slice(&(-40i16).to_le_bytes());
+        data[38..40].copy_from_slice(&(-50i16).to_le_bytes());
+        data[40..42].copy_from_slice(&(-60i16).to_le_bytes());
 
         let block = GeoClockEphCovMatrixBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 2.0);
@@ -1848,13 +1707,13 @@ mod tests {
         assert_eq!(e.e11, 100);
         assert_eq!(e.e22, 200);
         assert_eq!(e.e34, -60);
-        assert_eq!(e.scale_factor(), 8.0);
+        assert_eq!(e.scale_factor(), 0.25);
     }
 
     #[test]
     fn test_geo_clock_eph_cov_matrix_too_short() {
-        let header = header_for(5934, 0, 0);
         let data = vec![0u8; 14];
+        let header = header_for(5934, data.len(), 0, 0);
         assert!(GeoClockEphCovMatrixBlock::parse(&header, &data).is_err());
     }
 }

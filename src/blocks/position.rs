@@ -5,12 +5,60 @@ use crate::header::SbfHeader;
 use crate::types::{PvtError, PvtMode};
 
 use super::block_ids;
-use super::dnu::{u16_or_none, u8_or_none, F32_DNU, F64_DNU, I16_DNU, U16_DNU};
-use super::SbfBlockParse;
+#[cfg(test)]
+use super::dnu::F64_DNU;
+use super::dnu::{
+    degrees_or_none, f32_or_none, f64_or_none, std_dev_or_none, u16_or_none, u8_or_none, F32_DNU,
+    I16_DNU, U16_DNU,
+};
+use super::DecodeFields;
 
 // ============================================================================
 // Constants
 // ============================================================================
+
+// The four position and event blocks have the same revision-dependent tail.
+// Revision zero occupies the same padded space as revision one.
+pub(super) struct PvtTail {
+    pub nr_bases: u8,
+    pub ppp_info: u16,
+    pub latency_raw: u16,
+    pub h_accuracy_raw: u16,
+    pub v_accuracy_raw: u16,
+    pub misc: Option<u8>,
+}
+
+impl PvtTail {
+    pub fn parse(rev: u8, data: &[u8]) -> SbfResult<Self> {
+        let mut tail = Self {
+            nr_bases: 0,
+            ppp_info: 0,
+            latency_raw: U16_DNU,
+            h_accuracy_raw: U16_DNU,
+            v_accuracy_raw: U16_DNU,
+            misc: None,
+        };
+        if rev >= 1 {
+            let Some(&[n, a, b]) = data.get(83..86) else {
+                return Err(SbfError::ParseError(
+                    "Missing PVT base and PPP fields".into(),
+                ));
+            };
+            tail.nr_bases = n;
+            tail.ppp_info = u16::from_le_bytes([a, b]);
+        }
+        if rev >= 2 {
+            let Some(&[a, b, c, d, e, f, misc]) = data.get(86..93) else {
+                return Err(SbfError::ParseError("Missing PVT quality fields".into()));
+            };
+            tail.latency_raw = u16::from_le_bytes([a, b]);
+            tail.h_accuracy_raw = u16::from_le_bytes([c, d]);
+            tail.v_accuracy_raw = u16::from_le_bytes([e, f]);
+            tail.misc = Some(misc);
+        }
+        Ok(tail)
+    }
+}
 
 fn num_satellites_or_zero(nr_sv: u8) -> u8 {
     u8_or_none(nr_sv).unwrap_or(0)
@@ -23,522 +71,261 @@ fn dop_or_none(raw: u16) -> Option<f32> {
 }
 
 // ============================================================================
-// PVTGeodetic Block
+// PVT and external-event PVT share a wire layout. Keep distinct public
+// types and serde field names, with one parser for all four block IDs.
 // ============================================================================
+macro_rules! pvt_block {
+    ($block:ident, $description:literal, [$p1:ident, $p2:ident, $p3:ident], [$v1:ident, $v2:ident, $v3:ident]) => {
+        #[doc = $description]
+        #[derive(Debug, Clone)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        pub struct $block {
+            tow_ms: u32,
+            wnc: u16,
+            mode: u8,
+            error: u8,
+            $p1: f64,
+            $p2: f64,
+            $p3: f64,
+            undulation_m: f32,
+            $v1: f32,
+            $v2: f32,
+            $v3: f32,
+            cog_deg: f32,
+            rx_clk_bias_ms: f64,
+            rx_clk_drift_ppm: f32,
+            /// Time system of the receiver clock offset.
+            pub time_system: u8,
+            /// Coordinate datum.
+            pub datum: u8,
+            nr_sv: u8,
+            /// Correction flags.
+            pub wa_corr_info: u8,
+            /// Reference station ID or SBAS PRN.
+            pub reference_id: u16,
+            mean_corr_age_raw: u16,
+            /// Signal usage mask.
+            pub signal_info: u32,
+            /// Integrity alert flags.
+            pub alert_flag: u8,
+            /// Number of base stations (revision 1 and later).
+            pub nr_bases: u8,
+            /// PPP seed information (revision 1 and later).
+            pub ppp_info: u16,
+            latency_raw: u16,
+            h_accuracy_raw: u16,
+            v_accuracy_raw: u16,
+            /// Miscellaneous flags (revision 2 and later).
+            pub misc: Option<u8>,
+        }
 
-/// PVTGeodetic_v2 block (Block ID 4007)
-///
-/// Position, velocity, and time in geodetic coordinates.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct PvtGeodeticBlock {
-    /// Time of week in milliseconds
-    tow_ms: u32,
-    /// GPS week number
-    wnc: u16,
-    /// PVT mode
-    mode: u8,
-    /// Error code
-    error: u8,
-    /// Latitude in radians
-    latitude_rad: f64,
-    /// Longitude in radians
-    longitude_rad: f64,
-    /// Ellipsoidal height in meters
-    height_m: f64,
-    /// Geoid undulation in meters
-    undulation_m: f32,
-    /// North velocity in m/s
-    vn_mps: f32,
-    /// East velocity in m/s
-    ve_mps: f32,
-    /// Up velocity in m/s
-    vu_mps: f32,
-    /// Course over ground in degrees
-    cog_deg: f32,
-    /// Receiver clock bias in ms
-    rx_clk_bias_ms: f64,
-    /// Receiver clock drift in ppm
-    rx_clk_drift_ppm: f32,
-    /// Time system
-    pub time_system: u8,
-    /// Datum
-    pub datum: u8,
-    /// Number of satellites used
-    nr_sv: u8,
-    /// WAAS correction info
-    pub wa_corr_info: u8,
-    /// Reference station ID
-    pub reference_id: u16,
-    /// Mean correction age (raw, multiply by 0.01 for seconds)
-    mean_corr_age_raw: u16,
-    /// Signal usage info
-    pub signal_info: u32,
-    /// Alert flag
-    pub alert_flag: u8,
-    /// Number of base stations
-    pub nr_bases: u8,
-    /// PPP info
-    pub ppp_info: u16,
-    /// Latency (raw)
-    latency_raw: u16,
-    /// Horizontal accuracy (raw, multiply by 0.01 for meters)
-    h_accuracy_raw: u16,
-    /// Vertical accuracy (raw, multiply by 0.01 for meters)
-    v_accuracy_raw: u16,
+        impl $block {
+            pub fn tow_seconds(&self) -> f64 {
+                self.tow_ms as f64 * 0.001
+            }
+            pub fn tow_ms(&self) -> u32 {
+                self.tow_ms
+            }
+            pub fn wnc(&self) -> u16 {
+                self.wnc
+            }
+            pub fn mode(&self) -> PvtMode {
+                PvtMode::from_mode_byte(self.mode)
+            }
+            pub fn mode_raw(&self) -> u8 {
+                self.mode
+            }
+            pub fn error(&self) -> PvtError {
+                PvtError::from_error_byte(self.error)
+            }
+            pub fn error_raw(&self) -> u8 {
+                self.error
+            }
+            pub fn has_fix(&self) -> bool {
+                self.mode().has_fix() && self.error().is_ok()
+            }
+            /// A valid position with an assumed height (Mode bit 7).
+            pub fn is_2d_fix(&self) -> bool {
+                self.has_fix() && self.mode & 0x80 != 0
+            }
+            /// A valid position with a computed height.
+            pub fn is_3d_fix(&self) -> bool {
+                self.has_fix() && self.mode & 0x80 == 0
+            }
+            pub fn undulation_m(&self) -> Option<f32> {
+                f32_or_none(self.undulation_m)
+            }
+            pub fn course_over_ground_deg(&self) -> Option<f32> {
+                f32_or_none(self.cog_deg)
+            }
+            pub fn clock_bias_ms(&self) -> Option<f64> {
+                f64_or_none(self.rx_clk_bias_ms)
+            }
+            pub fn clock_drift_ppm(&self) -> Option<f32> {
+                f32_or_none(self.rx_clk_drift_ppm)
+            }
+            /// Number of satellites used, or zero if unavailable.
+            pub fn num_satellites(&self) -> u8 {
+                self.num_satellites_opt().unwrap_or(0)
+            }
+            /// None if the receiver reports 255.
+            pub fn num_satellites_opt(&self) -> Option<u8> {
+                u8_or_none(self.nr_sv)
+            }
+            pub fn num_satellites_raw(&self) -> u8 {
+                self.nr_sv
+            }
+            pub fn mean_corr_age_seconds(&self) -> Option<f32> {
+                super::dnu::u16_or_none(self.mean_corr_age_raw).map(|v| f32::from(v) * 0.01)
+            }
+            pub fn mean_corr_age_raw(&self) -> u16 {
+                self.mean_corr_age_raw
+            }
+            /// Receiver processing latency in seconds (revision 2 and later).
+            pub fn latency_seconds(&self) -> Option<f64> {
+                super::dnu::u16_or_none(self.latency_raw).map(|v| f64::from(v) * 0.0001)
+            }
+            pub fn latency_raw(&self) -> u16 {
+                self.latency_raw
+            }
+            /// Horizontal accuracy (2DRMS), in meters.
+            pub fn h_accuracy_m(&self) -> Option<f32> {
+                super::dnu::u16_or_none(self.h_accuracy_raw).map(|v| f32::from(v) * 0.01)
+            }
+            /// Two-sigma vertical accuracy, in meters.
+            pub fn v_accuracy_m(&self) -> Option<f32> {
+                super::dnu::u16_or_none(self.v_accuracy_raw).map(|v| f32::from(v) * 0.01)
+            }
+            pub fn h_accuracy_raw(&self) -> u16 {
+                self.h_accuracy_raw
+            }
+            pub fn v_accuracy_raw(&self) -> u16 {
+                self.v_accuracy_raw
+            }
+        }
+
+        impl DecodeFields for $block {
+            fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+                if data.len() < 83 {
+                    return Err(SbfError::ParseError(format!(
+                        "{} too short",
+                        super::block_name(header.block_id)
+                    )));
+                }
+                let tail = PvtTail::parse(header.block_rev, data)?;
+                Ok(Self {
+                    tow_ms: header.tow_ms,
+                    wnc: header.wnc,
+                    mode: data[12],
+                    error: data[13],
+                    $p1: f64::from_le_bytes(data[14..22].try_into().unwrap()),
+                    $p2: f64::from_le_bytes(data[22..30].try_into().unwrap()),
+                    $p3: f64::from_le_bytes(data[30..38].try_into().unwrap()),
+                    undulation_m: f32::from_le_bytes(data[38..42].try_into().unwrap()),
+                    $v1: f32::from_le_bytes(data[42..46].try_into().unwrap()),
+                    $v2: f32::from_le_bytes(data[46..50].try_into().unwrap()),
+                    $v3: f32::from_le_bytes(data[50..54].try_into().unwrap()),
+                    cog_deg: f32::from_le_bytes(data[54..58].try_into().unwrap()),
+                    rx_clk_bias_ms: f64::from_le_bytes(data[58..66].try_into().unwrap()),
+                    rx_clk_drift_ppm: f32::from_le_bytes(data[66..70].try_into().unwrap()),
+                    time_system: data[70],
+                    datum: data[71],
+                    nr_sv: data[72],
+                    wa_corr_info: data[73],
+                    reference_id: u16::from_le_bytes(data[74..76].try_into().unwrap()),
+                    mean_corr_age_raw: u16::from_le_bytes(data[76..78].try_into().unwrap()),
+                    signal_info: u32::from_le_bytes(data[78..82].try_into().unwrap()),
+                    alert_flag: data[82],
+                    nr_bases: tail.nr_bases,
+                    ppp_info: tail.ppp_info,
+                    latency_raw: tail.latency_raw,
+                    h_accuracy_raw: tail.h_accuracy_raw,
+                    v_accuracy_raw: tail.v_accuracy_raw,
+                    misc: tail.misc,
+                })
+            }
+        }
+    };
 }
 
-impl PvtGeodeticBlock {
-    // Time accessors
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-
-    // Mode/error accessors
-    pub fn mode(&self) -> PvtMode {
-        PvtMode::from_mode_byte(self.mode)
-    }
-    pub fn mode_raw(&self) -> u8 {
-        self.mode
-    }
-    pub fn error(&self) -> PvtError {
-        PvtError::from_error_byte(self.error)
-    }
-    pub fn error_raw(&self) -> u8 {
-        self.error
-    }
-    pub fn has_fix(&self) -> bool {
-        self.mode().has_fix() && self.error().is_ok()
-    }
-
-    // Position accessors (scaled)
-    pub fn latitude_deg(&self) -> Option<f64> {
-        if self.latitude_rad == F64_DNU {
-            None
-        } else {
-            Some(self.latitude_rad.to_degrees())
+macro_rules! geodetic_pvt {
+    ($block:ident, $description:literal) => {
+        pvt_block!(
+            $block,
+            $description,
+            [latitude_rad, longitude_rad, height_m],
+            [vn_mps, ve_mps, vu_mps]
+        );
+        impl $block {
+            pub fn latitude_deg(&self) -> Option<f64> {
+                degrees_or_none(self.latitude_rad)
+            }
+            pub fn longitude_deg(&self) -> Option<f64> {
+                degrees_or_none(self.longitude_rad)
+            }
+            pub fn latitude_rad(&self) -> f64 {
+                self.latitude_rad
+            }
+            pub fn longitude_rad(&self) -> f64 {
+                self.longitude_rad
+            }
+            pub fn height_m(&self) -> Option<f64> {
+                f64_or_none(self.height_m)
+            }
+            pub fn velocity_north_mps(&self) -> Option<f32> {
+                f32_or_none(self.vn_mps)
+            }
+            pub fn velocity_east_mps(&self) -> Option<f32> {
+                f32_or_none(self.ve_mps)
+            }
+            pub fn velocity_up_mps(&self) -> Option<f32> {
+                f32_or_none(self.vu_mps)
+            }
         }
-    }
-    pub fn longitude_deg(&self) -> Option<f64> {
-        if self.longitude_rad == F64_DNU {
-            None
-        } else {
-            Some(self.longitude_rad.to_degrees())
-        }
-    }
-    pub fn height_m(&self) -> Option<f64> {
-        if self.height_m == F64_DNU {
-            None
-        } else {
-            Some(self.height_m)
-        }
-    }
-    pub fn undulation_m(&self) -> Option<f32> {
-        if self.undulation_m == F32_DNU {
-            None
-        } else {
-            Some(self.undulation_m)
-        }
-    }
-
-    // Position accessors (raw)
-    pub fn latitude_rad(&self) -> f64 {
-        self.latitude_rad
-    }
-    pub fn longitude_rad(&self) -> f64 {
-        self.longitude_rad
-    }
-
-    // Velocity accessors
-    pub fn velocity_north_mps(&self) -> Option<f32> {
-        if self.vn_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vn_mps)
-        }
-    }
-    pub fn velocity_east_mps(&self) -> Option<f32> {
-        if self.ve_mps == F32_DNU {
-            None
-        } else {
-            Some(self.ve_mps)
-        }
-    }
-    pub fn velocity_up_mps(&self) -> Option<f32> {
-        if self.vu_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vu_mps)
-        }
-    }
-    pub fn course_over_ground_deg(&self) -> Option<f32> {
-        if self.cog_deg == F32_DNU {
-            None
-        } else {
-            Some(self.cog_deg)
-        }
-    }
-
-    // Clock accessors
-    pub fn clock_bias_ms(&self) -> Option<f64> {
-        if self.rx_clk_bias_ms == F64_DNU {
-            None
-        } else {
-            Some(self.rx_clk_bias_ms)
-        }
-    }
-    pub fn clock_drift_ppm(&self) -> Option<f32> {
-        if self.rx_clk_drift_ppm == F32_DNU {
-            None
-        } else {
-            Some(self.rx_clk_drift_ppm)
-        }
-    }
-
-    // Satellite count
-    /// Number of satellites used in the PVT computation.
-    ///
-    /// Returns `0` when the SBF `NrSV` field is not available (`255`). Use
-    /// [`Self::num_satellites_opt`] to distinguish unavailable from a real zero.
-    pub fn num_satellites(&self) -> u8 {
-        num_satellites_or_zero(self.nr_sv)
-    }
-    /// Number of satellites used in the PVT computation, or `None` when unavailable.
-    pub fn num_satellites_opt(&self) -> Option<u8> {
-        u8_or_none(self.nr_sv)
-    }
-    /// Raw `NrSV` field from the SBF block.
-    pub fn num_satellites_raw(&self) -> u8 {
-        self.nr_sv
-    }
-
-    // Accuracy (scaled)
-    pub fn h_accuracy_m(&self) -> Option<f32> {
-        if self.h_accuracy_raw == U16_DNU {
-            None
-        } else {
-            Some(self.h_accuracy_raw as f32 * 0.01)
-        }
-    }
-    pub fn v_accuracy_m(&self) -> Option<f32> {
-        if self.v_accuracy_raw == U16_DNU {
-            None
-        } else {
-            Some(self.v_accuracy_raw as f32 * 0.01)
-        }
-    }
-
-    // Accuracy (raw)
-    pub fn h_accuracy_raw(&self) -> u16 {
-        self.h_accuracy_raw
-    }
-    pub fn v_accuracy_raw(&self) -> u16 {
-        self.v_accuracy_raw
-    }
-
-    // Correction age
-    pub fn mean_corr_age_seconds(&self) -> Option<f32> {
-        if self.mean_corr_age_raw == U16_DNU {
-            None
-        } else {
-            Some(self.mean_corr_age_raw as f32 * 0.01)
-        }
-    }
+    };
 }
 
-impl SbfBlockParse for PvtGeodeticBlock {
-    const BLOCK_ID: u16 = block_ids::PVT_GEODETIC;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 83 {
-            return Err(SbfError::ParseError("PVTGeodetic too short".into()));
+macro_rules! cartesian_pvt {
+    ($block:ident, $description:literal) => {
+        pvt_block!(
+            $block,
+            $description,
+            [x_m, y_m, z_m],
+            [vx_mps, vy_mps, vz_mps]
+        );
+        impl $block {
+            pub fn x_m(&self) -> Option<f64> {
+                f64_or_none(self.x_m)
+            }
+            pub fn y_m(&self) -> Option<f64> {
+                f64_or_none(self.y_m)
+            }
+            pub fn z_m(&self) -> Option<f64> {
+                f64_or_none(self.z_m)
+            }
+            pub fn vx_mps(&self) -> Option<f32> {
+                f32_or_none(self.vx_mps)
+            }
+            pub fn vy_mps(&self) -> Option<f32> {
+                f32_or_none(self.vy_mps)
+            }
+            pub fn vz_mps(&self) -> Option<f32> {
+                f32_or_none(self.vz_mps)
+            }
         }
-
-        // Offsets from data start (after sync):
-        // 0-1: CRC, 2-3: ID, 4-5: Length
-        // 6-9: TOW, 10-11: WNc
-        // 12: Mode, 13: Error
-        // 14-21: Latitude (f64)
-        // 22-29: Longitude (f64)
-        // 30-37: Height (f64)
-        // 38-41: Undulation (f32)
-        // 42-45: Vn (f32)
-        // 46-49: Ve (f32)
-        // 50-53: Vu (f32)
-        // 54-57: COG (f32)
-        // 58-65: RxClkBias (f64)
-        // 66-69: RxClkDrift (f32)
-        // 70: TimeSystem
-        // 71: Datum
-        // 72: NrSV
-        // 73: WACorrInfo
-        // 74-75: ReferenceID
-        // 76-77: MeanCorrAge
-        // 78-81: SignalInfo
-        // 82: AlertFlag
-
-        let mode = data[12];
-        let error = data[13];
-
-        let latitude_rad = f64::from_le_bytes(data[14..22].try_into().unwrap());
-        let longitude_rad = f64::from_le_bytes(data[22..30].try_into().unwrap());
-        let height_m = f64::from_le_bytes(data[30..38].try_into().unwrap());
-        let undulation_m = f32::from_le_bytes(data[38..42].try_into().unwrap());
-
-        let vn_mps = f32::from_le_bytes(data[42..46].try_into().unwrap());
-        let ve_mps = f32::from_le_bytes(data[46..50].try_into().unwrap());
-        let vu_mps = f32::from_le_bytes(data[50..54].try_into().unwrap());
-        let cog_deg = f32::from_le_bytes(data[54..58].try_into().unwrap());
-
-        let rx_clk_bias_ms = f64::from_le_bytes(data[58..66].try_into().unwrap());
-        let rx_clk_drift_ppm = f32::from_le_bytes(data[66..70].try_into().unwrap());
-
-        let time_system = data[70];
-        let datum = data[71];
-        let nr_sv = data[72];
-        let wa_corr_info = data[73];
-        let reference_id = u16::from_le_bytes([data[74], data[75]]);
-        let mean_corr_age_raw = u16::from_le_bytes([data[76], data[77]]);
-        let signal_info = u32::from_le_bytes(data[78..82].try_into().unwrap());
-        let alert_flag = data[82];
-
-        // Rev 1+ fields
-        let (nr_bases, ppp_info, latency_raw, h_accuracy_raw, v_accuracy_raw) =
-            if header.block_rev >= 1 && data.len() >= 92 {
-                (
-                    data[83],
-                    u16::from_le_bytes([data[84], data[85]]),
-                    u16::from_le_bytes([data[86], data[87]]),
-                    u16::from_le_bytes([data[88], data[89]]),
-                    u16::from_le_bytes([data[90], data[91]]),
-                )
-            } else {
-                (0, 0, 0, U16_DNU, U16_DNU)
-            };
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            mode,
-            error,
-            latitude_rad,
-            longitude_rad,
-            height_m,
-            undulation_m,
-            vn_mps,
-            ve_mps,
-            vu_mps,
-            cog_deg,
-            rx_clk_bias_ms,
-            rx_clk_drift_ppm,
-            time_system,
-            datum,
-            nr_sv,
-            wa_corr_info,
-            reference_id,
-            mean_corr_age_raw,
-            signal_info,
-            alert_flag,
-            nr_bases,
-            ppp_info,
-            latency_raw,
-            h_accuracy_raw,
-            v_accuracy_raw,
-        })
-    }
+    };
 }
 
-// ============================================================================
-// PVTCartesian Block
-// ============================================================================
+pub(super) use {cartesian_pvt, geodetic_pvt, pvt_block};
 
-/// PVTCartesian_v2 block (Block ID 4006)
-///
-/// Position, velocity, and time in ECEF Cartesian coordinates.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct PvtCartesianBlock {
-    tow_ms: u32,
-    wnc: u16,
-    mode: u8,
-    error: u8,
-    x_m: f64,
-    y_m: f64,
-    z_m: f64,
-    undulation_m: f32,
-    vx_mps: f32,
-    vy_mps: f32,
-    vz_mps: f32,
-    cog_deg: f32,
-    rx_clk_bias_ms: f64,
-    rx_clk_drift_ppm: f32,
-    pub time_system: u8,
-    pub datum: u8,
-    nr_sv: u8,
-    pub wa_corr_info: u8,
-    pub reference_id: u16,
-    mean_corr_age_raw: u16,
-    pub signal_info: u32,
-    pub alert_flag: u8,
-    pub nr_bases: u8,
-}
-
-impl PvtCartesianBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-
-    pub fn mode(&self) -> PvtMode {
-        PvtMode::from_mode_byte(self.mode)
-    }
-    pub fn error(&self) -> PvtError {
-        PvtError::from_error_byte(self.error)
-    }
-    pub fn has_fix(&self) -> bool {
-        self.mode().has_fix() && self.error().is_ok()
-    }
-
-    // ECEF position
-    pub fn x_m(&self) -> Option<f64> {
-        if self.x_m == F64_DNU {
-            None
-        } else {
-            Some(self.x_m)
-        }
-    }
-    pub fn y_m(&self) -> Option<f64> {
-        if self.y_m == F64_DNU {
-            None
-        } else {
-            Some(self.y_m)
-        }
-    }
-    pub fn z_m(&self) -> Option<f64> {
-        if self.z_m == F64_DNU {
-            None
-        } else {
-            Some(self.z_m)
-        }
-    }
-
-    // ECEF velocity
-    pub fn vx_mps(&self) -> Option<f32> {
-        if self.vx_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vx_mps)
-        }
-    }
-    pub fn vy_mps(&self) -> Option<f32> {
-        if self.vy_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vy_mps)
-        }
-    }
-    pub fn vz_mps(&self) -> Option<f32> {
-        if self.vz_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vz_mps)
-        }
-    }
-
-    /// Number of satellites used in the PVT computation.
-    ///
-    /// Returns `0` when the SBF `NrSV` field is not available (`255`). Use
-    /// [`Self::num_satellites_opt`] to distinguish unavailable from a real zero.
-    pub fn num_satellites(&self) -> u8 {
-        num_satellites_or_zero(self.nr_sv)
-    }
-    /// Number of satellites used in the PVT computation, or `None` when unavailable.
-    pub fn num_satellites_opt(&self) -> Option<u8> {
-        u8_or_none(self.nr_sv)
-    }
-    /// Raw `NrSV` field from the SBF block.
-    pub fn num_satellites_raw(&self) -> u8 {
-        self.nr_sv
-    }
-}
-
-impl SbfBlockParse for PvtCartesianBlock {
-    const BLOCK_ID: u16 = block_ids::PVT_CARTESIAN;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 83 {
-            return Err(SbfError::ParseError("PVTCartesian too short".into()));
-        }
-
-        let mode = data[12];
-        let error = data[13];
-
-        let x_m = f64::from_le_bytes(data[14..22].try_into().unwrap());
-        let y_m = f64::from_le_bytes(data[22..30].try_into().unwrap());
-        let z_m = f64::from_le_bytes(data[30..38].try_into().unwrap());
-        let undulation_m = f32::from_le_bytes(data[38..42].try_into().unwrap());
-
-        let vx_mps = f32::from_le_bytes(data[42..46].try_into().unwrap());
-        let vy_mps = f32::from_le_bytes(data[46..50].try_into().unwrap());
-        let vz_mps = f32::from_le_bytes(data[50..54].try_into().unwrap());
-        let cog_deg = f32::from_le_bytes(data[54..58].try_into().unwrap());
-
-        let rx_clk_bias_ms = f64::from_le_bytes(data[58..66].try_into().unwrap());
-        let rx_clk_drift_ppm = f32::from_le_bytes(data[66..70].try_into().unwrap());
-
-        let time_system = data[70];
-        let datum = data[71];
-        let nr_sv = data[72];
-        let wa_corr_info = data[73];
-        let reference_id = u16::from_le_bytes([data[74], data[75]]);
-        let mean_corr_age_raw = u16::from_le_bytes([data[76], data[77]]);
-        let signal_info = u32::from_le_bytes(data[78..82].try_into().unwrap());
-        let alert_flag = data[82];
-
-        let nr_bases = if header.block_rev >= 1 && data.len() >= 84 {
-            data[83]
-        } else {
-            0
-        };
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            mode,
-            error,
-            x_m,
-            y_m,
-            z_m,
-            undulation_m,
-            vx_mps,
-            vy_mps,
-            vz_mps,
-            cog_deg,
-            rx_clk_bias_ms,
-            rx_clk_drift_ppm,
-            time_system,
-            datum,
-            nr_sv,
-            wa_corr_info,
-            reference_id,
-            mean_corr_age_raw,
-            signal_info,
-            alert_flag,
-            nr_bases,
-        })
-    }
-}
+geodetic_pvt!(
+    PvtGeodeticBlock,
+    "PVTGeodetic (4007), geodetic position, velocity and time."
+);
+cartesian_pvt!(
+    PvtCartesianBlock,
+    "PVTCartesian (4006), ECEF position, velocity and time."
+);
 
 // ============================================================================
 // DOP Block
@@ -548,7 +335,9 @@ impl SbfBlockParse for PvtCartesianBlock {
 ///
 /// Dilution of Precision values.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DopBlock {
+    legacy_error: Option<u8>,
     tow_ms: u32,
     wnc: u16,
     nr_sv: u8,
@@ -561,6 +350,20 @@ pub struct DopBlock {
 }
 
 impl DopBlock {
+    /// Original DOP wire number, including legacy DOP (5909).
+    pub fn wire_id(&self) -> u16 {
+        if self.legacy_error.is_some() {
+            block_ids::DOP_LEGACY
+        } else {
+            block_ids::DOP
+        }
+    }
+
+    /// Original legacy Error code. This byte is reserved in DOP (4001).
+    pub fn legacy_error_raw(&self) -> Option<u8> {
+        self.legacy_error
+    }
+
     pub fn tow_seconds(&self) -> f64 {
         self.tow_ms as f64 * 0.001
     }
@@ -651,25 +454,15 @@ impl DopBlock {
 
     // Protection levels
     pub fn hpl_m(&self) -> Option<f32> {
-        if self.hpl_m == F32_DNU {
-            None
-        } else {
-            Some(self.hpl_m)
-        }
+        f32_or_none(self.hpl_m)
     }
     pub fn vpl_m(&self) -> Option<f32> {
-        if self.vpl_m == F32_DNU {
-            None
-        } else {
-            Some(self.vpl_m)
-        }
+        f32_or_none(self.vpl_m)
     }
 }
 
-impl SbfBlockParse for DopBlock {
-    const BLOCK_ID: u16 = block_ids::DOP;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for DopBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 22 {
             return Err(SbfError::ParseError("DOP block too short".into()));
         }
@@ -700,6 +493,7 @@ impl SbfBlockParse for DopBlock {
         };
 
         Ok(Self {
+            legacy_error: (header.block_id == block_ids::DOP_LEGACY).then_some(data[13]),
             tow_ms: header.tow_ms,
             wnc: header.wnc,
             nr_sv,
@@ -721,6 +515,7 @@ impl SbfBlockParse for DopBlock {
 ///
 /// Position solution in ECEF Cartesian coordinates with base vector and covariance.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PosCartBlock {
     tow_ms: u32,
     wnc: u16,
@@ -771,68 +566,32 @@ impl PosCartBlock {
     }
 
     pub fn x_m(&self) -> Option<f64> {
-        if self.x_m == F64_DNU {
-            None
-        } else {
-            Some(self.x_m)
-        }
+        f64_or_none(self.x_m)
     }
     pub fn y_m(&self) -> Option<f64> {
-        if self.y_m == F64_DNU {
-            None
-        } else {
-            Some(self.y_m)
-        }
+        f64_or_none(self.y_m)
     }
     pub fn z_m(&self) -> Option<f64> {
-        if self.z_m == F64_DNU {
-            None
-        } else {
-            Some(self.z_m)
-        }
+        f64_or_none(self.z_m)
     }
     pub fn base_to_rover_x_m(&self) -> Option<f64> {
-        if self.base_x_m == F64_DNU {
-            None
-        } else {
-            Some(self.base_x_m)
-        }
+        f64_or_none(self.base_x_m)
     }
     pub fn base_to_rover_y_m(&self) -> Option<f64> {
-        if self.base_y_m == F64_DNU {
-            None
-        } else {
-            Some(self.base_y_m)
-        }
+        f64_or_none(self.base_y_m)
     }
     pub fn base_to_rover_z_m(&self) -> Option<f64> {
-        if self.base_z_m == F64_DNU {
-            None
-        } else {
-            Some(self.base_z_m)
-        }
+        f64_or_none(self.base_z_m)
     }
 
     pub fn x_std_m(&self) -> Option<f32> {
-        if self.cov_xx == F32_DNU || self.cov_xx < 0.0 {
-            None
-        } else {
-            Some(self.cov_xx.sqrt())
-        }
+        std_dev_or_none(self.cov_xx)
     }
     pub fn y_std_m(&self) -> Option<f32> {
-        if self.cov_yy == F32_DNU || self.cov_yy < 0.0 {
-            None
-        } else {
-            Some(self.cov_yy.sqrt())
-        }
+        std_dev_or_none(self.cov_yy)
     }
     pub fn z_std_m(&self) -> Option<f32> {
-        if self.cov_zz == F32_DNU || self.cov_zz < 0.0 {
-            None
-        } else {
-            Some(self.cov_zz.sqrt())
-        }
+        std_dev_or_none(self.cov_zz)
     }
 
     pub fn pdop(&self) -> Option<f32> {
@@ -880,38 +639,36 @@ impl PosCartBlock {
     }
 }
 
-impl SbfBlockParse for PosCartBlock {
-    const BLOCK_ID: u16 = block_ids::POS_CART;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for PosCartBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 106 {
             return Err(SbfError::ParseError("PosCart too short".into()));
         }
 
         let mode = data[12];
         let error = data[13];
-        // Byte 14 is reserved.
+        // The reserved byte follows Misc at offset 93.
 
-        let x_m = f64::from_le_bytes(data[15..23].try_into().unwrap());
-        let y_m = f64::from_le_bytes(data[23..31].try_into().unwrap());
-        let z_m = f64::from_le_bytes(data[31..39].try_into().unwrap());
+        let x_m = f64::from_le_bytes(data[14..22].try_into().unwrap());
+        let y_m = f64::from_le_bytes(data[22..30].try_into().unwrap());
+        let z_m = f64::from_le_bytes(data[30..38].try_into().unwrap());
 
-        let base_x_m = f64::from_le_bytes(data[39..47].try_into().unwrap());
-        let base_y_m = f64::from_le_bytes(data[47..55].try_into().unwrap());
-        let base_z_m = f64::from_le_bytes(data[55..63].try_into().unwrap());
+        let base_x_m = f64::from_le_bytes(data[38..46].try_into().unwrap());
+        let base_y_m = f64::from_le_bytes(data[46..54].try_into().unwrap());
+        let base_z_m = f64::from_le_bytes(data[54..62].try_into().unwrap());
 
-        let cov_xx = f32::from_le_bytes(data[63..67].try_into().unwrap());
-        let cov_yy = f32::from_le_bytes(data[67..71].try_into().unwrap());
-        let cov_zz = f32::from_le_bytes(data[71..75].try_into().unwrap());
-        let cov_xy = f32::from_le_bytes(data[75..79].try_into().unwrap());
-        let cov_xz = f32::from_le_bytes(data[79..83].try_into().unwrap());
-        let cov_yz = f32::from_le_bytes(data[83..87].try_into().unwrap());
+        let cov_xx = f32::from_le_bytes(data[62..66].try_into().unwrap());
+        let cov_yy = f32::from_le_bytes(data[66..70].try_into().unwrap());
+        let cov_zz = f32::from_le_bytes(data[70..74].try_into().unwrap());
+        let cov_xy = f32::from_le_bytes(data[74..78].try_into().unwrap());
+        let cov_xz = f32::from_le_bytes(data[78..82].try_into().unwrap());
+        let cov_yz = f32::from_le_bytes(data[82..86].try_into().unwrap());
 
-        let pdop_raw = u16::from_le_bytes([data[87], data[88]]);
-        let hdop_raw = u16::from_le_bytes([data[89], data[90]]);
-        let vdop_raw = u16::from_le_bytes([data[91], data[92]]);
+        let pdop_raw = u16::from_le_bytes([data[86], data[87]]);
+        let hdop_raw = u16::from_le_bytes([data[88], data[89]]);
+        let vdop_raw = u16::from_le_bytes([data[90], data[91]]);
 
-        let misc = data[93];
+        let misc = data[92];
         let alert_flag = data[94];
         let datum = data[95];
         let nr_sv = data[96];
@@ -956,8 +713,20 @@ impl SbfBlockParse for PosCartBlock {
 // PVTSatCartesian Block
 // ============================================================================
 
+/// Raw delay corrections added to PVTSatCartesian in revision 1.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SatDelays {
+    pub iono_msb: i16,
+    pub tropo_msb: i16,
+    pub iono_lsb: u8,
+    pub tropo_lsb: u8,
+    pub iono_model: u8,
+}
+
 /// Per-satellite ECEF position and velocity data.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PvtSatCartesianSatPos {
     pub svid: u8,
     pub freq_nr: u8,
@@ -968,60 +737,38 @@ pub struct PvtSatCartesianSatPos {
     vx_mps: f32,
     vy_mps: f32,
     vz_mps: f32,
+    pub delays: Option<SatDelays>,
 }
 
 impl PvtSatCartesianSatPos {
     pub fn x_m(&self) -> Option<f64> {
-        if self.x_m == F64_DNU {
-            None
-        } else {
-            Some(self.x_m)
-        }
+        f64_or_none(self.x_m)
     }
 
     pub fn y_m(&self) -> Option<f64> {
-        if self.y_m == F64_DNU {
-            None
-        } else {
-            Some(self.y_m)
-        }
+        f64_or_none(self.y_m)
     }
 
     pub fn z_m(&self) -> Option<f64> {
-        if self.z_m == F64_DNU {
-            None
-        } else {
-            Some(self.z_m)
-        }
+        f64_or_none(self.z_m)
     }
 
     pub fn vx_mps(&self) -> Option<f32> {
-        if self.vx_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vx_mps)
-        }
+        f32_or_none(self.vx_mps)
     }
 
     pub fn vy_mps(&self) -> Option<f32> {
-        if self.vy_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vy_mps)
-        }
+        f32_or_none(self.vy_mps)
     }
 
     pub fn vz_mps(&self) -> Option<f32> {
-        if self.vz_mps == F32_DNU {
-            None
-        } else {
-            Some(self.vz_mps)
-        }
+        f32_or_none(self.vz_mps)
     }
 }
 
 /// PVTSatCartesian block (Block ID 4008).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PvtSatCartesianBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1046,28 +793,28 @@ impl PvtSatCartesianBlock {
     }
 }
 
-impl SbfBlockParse for PvtSatCartesianBlock {
-    const BLOCK_ID: u16 = block_ids::PVT_SAT_CARTESIAN;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for PvtSatCartesianBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("PVTSatCartesian too short".into()));
         }
 
         let n = data[12] as usize;
         let sb_length = data[13] as usize;
-        if sb_length < 40 {
+        if sb_length < 40 || (header.block_rev >= 1 && sb_length < 47) {
             return Err(SbfError::ParseError(
                 "PVTSatCartesian SBLength too small".into(),
             ));
         }
 
-        let mut satellites = Vec::new();
+        let mut satellites = Vec::with_capacity(n);
         let mut offset = 14;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "PvtSatCartesian sub-block exceeds declared length".into(),
+                ));
             }
 
             let svid = data[offset];
@@ -1080,7 +827,15 @@ impl SbfBlockParse for PvtSatCartesianBlock {
             let vy_mps = f32::from_le_bytes(data[offset + 32..offset + 36].try_into().unwrap());
             let vz_mps = f32::from_le_bytes(data[offset + 36..offset + 40].try_into().unwrap());
 
+            let delays = (header.block_rev >= 1).then(|| SatDelays {
+                iono_msb: i16::from_le_bytes([data[offset + 40], data[offset + 41]]),
+                tropo_msb: i16::from_le_bytes([data[offset + 42], data[offset + 43]]),
+                iono_lsb: data[offset + 44],
+                tropo_lsb: data[offset + 45],
+                iono_model: data[offset + 46],
+            });
             satellites.push(PvtSatCartesianSatPos {
+                delays,
                 svid,
                 freq_nr,
                 iode,
@@ -1109,6 +864,7 @@ impl SbfBlockParse for PvtSatCartesianBlock {
 
 /// Residual entry for a single measurement component.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PvtResidualsV2ResidualInfo {
     e_i_m: f32,
     w_i_raw: u16,
@@ -1117,11 +873,7 @@ pub struct PvtResidualsV2ResidualInfo {
 
 impl PvtResidualsV2ResidualInfo {
     pub fn residual_m(&self) -> Option<f32> {
-        if self.e_i_m == F32_DNU {
-            None
-        } else {
-            Some(self.e_i_m)
-        }
+        f32_or_none(self.e_i_m)
     }
 
     pub fn weight(&self) -> Option<u16> {
@@ -1143,6 +895,7 @@ impl PvtResidualsV2ResidualInfo {
 
 /// Per-signal residual metadata and nested residual entries.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PvtResidualsV2SatSignalInfo {
     pub svid: u8,
     pub freq_nr: u8,
@@ -1172,6 +925,7 @@ impl PvtResidualsV2SatSignalInfo {
 
 /// PVTResiduals_v2 block (Block ID 4009).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PvtResidualsV2Block {
     tow_ms: u32,
     wnc: u16,
@@ -1202,11 +956,9 @@ fn residual_count_from_meas_info(meas_info: u8) -> usize {
         + ((meas_info & (1 << 4) != 0) as usize)
 }
 
-impl SbfBlockParse for PvtResidualsV2Block {
-    const BLOCK_ID: u16 = block_ids::PVT_RESIDUALS_V2;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 15 {
+impl DecodeFields for PvtResidualsV2Block {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 18 {
             return Err(SbfError::ParseError("PVTResiduals_v2 too short".into()));
         }
 
@@ -1225,12 +977,15 @@ impl SbfBlockParse for PvtResidualsV2Block {
             ));
         }
 
-        let mut sat_signal_info = Vec::new();
-        let mut offset = 15;
+        let mut sat_signal_info = Vec::with_capacity(n);
+        // Three reserved bytes follow the second stride.
+        let mut offset = 18;
 
         for _ in 0..n {
             if offset + sb1_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "PvtResidualsV2 sub-block exceeds declared length".into(),
+                ));
             }
 
             let svid = data[offset];
@@ -1241,14 +996,20 @@ impl SbfBlockParse for PvtResidualsV2Block {
             let meas_info = data[offset + 5];
             let iode = u16::from_le_bytes([data[offset + 6], data[offset + 7]]);
             let corr_age_raw = u16::from_le_bytes([data[offset + 8], data[offset + 9]]);
-            let reference_id = u16::from_le_bytes([data[offset + 10], data[offset + 11]]);
+            let reference_id = if header.block_rev >= 1 {
+                u16::from_le_bytes([data[offset + 10], data[offset + 11]])
+            } else {
+                0
+            };
             offset += sb1_length;
 
             let residual_count = residual_count_from_meas_info(meas_info);
-            let mut residuals = Vec::new();
+            let mut residuals = Vec::with_capacity(residual_count);
             for _ in 0..residual_count {
                 if offset + sb2_length > data.len() {
-                    break;
+                    return Err(SbfError::ParseError(
+                        "PvtResidualsV2 sub-block exceeds declared length".into(),
+                    ));
                 }
 
                 let e_i_m = f32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
@@ -1291,6 +1052,7 @@ impl SbfBlockParse for PvtResidualsV2Block {
 
 /// RAIM integrity statistics.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RaimStatisticsV2Block {
     tow_ms: u32,
     wnc: u16,
@@ -1316,35 +1078,19 @@ impl RaimStatisticsV2Block {
     }
 
     pub fn herl_position_m(&self) -> Option<f32> {
-        if self.herl_position_m == F32_DNU {
-            None
-        } else {
-            Some(self.herl_position_m)
-        }
+        f32_or_none(self.herl_position_m)
     }
 
     pub fn verl_position_m(&self) -> Option<f32> {
-        if self.verl_position_m == F32_DNU {
-            None
-        } else {
-            Some(self.verl_position_m)
-        }
+        f32_or_none(self.verl_position_m)
     }
 
     pub fn herl_velocity_mps(&self) -> Option<f32> {
-        if self.herl_velocity_mps == F32_DNU {
-            None
-        } else {
-            Some(self.herl_velocity_mps)
-        }
+        f32_or_none(self.herl_velocity_mps)
     }
 
     pub fn verl_velocity_mps(&self) -> Option<f32> {
-        if self.verl_velocity_mps == F32_DNU {
-            None
-        } else {
-            Some(self.verl_velocity_mps)
-        }
+        f32_or_none(self.verl_velocity_mps)
     }
 
     pub fn overall_model(&self) -> Option<u16> {
@@ -1356,10 +1102,8 @@ impl RaimStatisticsV2Block {
     }
 }
 
-impl SbfBlockParse for RaimStatisticsV2Block {
-    const BLOCK_ID: u16 = block_ids::RAIM_STATISTICS_V2;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for RaimStatisticsV2Block {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 34 {
             return Err(SbfError::ParseError("RAIMStatistics_v2 too short".into()));
         }
@@ -1390,6 +1134,7 @@ impl SbfBlockParse for RaimStatisticsV2Block {
 
 /// Base vector info in ECEF Cartesian coordinates
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BaseVectorCartInfo {
     pub nr_sv: u8,
     error: u8,
@@ -1417,46 +1162,22 @@ impl BaseVectorCartInfo {
     }
 
     pub fn dx_m(&self) -> Option<f64> {
-        if self.dx_m == F64_DNU {
-            None
-        } else {
-            Some(self.dx_m)
-        }
+        f64_or_none(self.dx_m)
     }
     pub fn dy_m(&self) -> Option<f64> {
-        if self.dy_m == F64_DNU {
-            None
-        } else {
-            Some(self.dy_m)
-        }
+        f64_or_none(self.dy_m)
     }
     pub fn dz_m(&self) -> Option<f64> {
-        if self.dz_m == F64_DNU {
-            None
-        } else {
-            Some(self.dz_m)
-        }
+        f64_or_none(self.dz_m)
     }
     pub fn dvx_mps(&self) -> Option<f32> {
-        if self.dvx_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dvx_mps)
-        }
+        f32_or_none(self.dvx_mps)
     }
     pub fn dvy_mps(&self) -> Option<f32> {
-        if self.dvy_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dvy_mps)
-        }
+        f32_or_none(self.dvy_mps)
     }
     pub fn dvz_mps(&self) -> Option<f32> {
-        if self.dvz_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dvz_mps)
-        }
+        f32_or_none(self.dvz_mps)
     }
 
     pub fn azimuth_deg(&self) -> Option<f64> {
@@ -1485,6 +1206,7 @@ impl BaseVectorCartInfo {
 
 /// BaseVectorCart block (Block ID 4043)
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BaseVectorCartBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1507,10 +1229,8 @@ impl BaseVectorCartBlock {
     }
 }
 
-impl SbfBlockParse for BaseVectorCartBlock {
-    const BLOCK_ID: u16 = block_ids::BASE_VECTOR_CART;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BaseVectorCartBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("BaseVectorCart too short".into()));
         }
@@ -1524,12 +1244,14 @@ impl SbfBlockParse for BaseVectorCartBlock {
             ));
         }
 
-        let mut vectors = Vec::new();
+        let mut vectors = Vec::with_capacity(n);
         let mut offset = 14;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "BaseVectorCart sub-block exceeds declared length".into(),
+                ));
             }
 
             let nr_sv = data[offset];
@@ -1587,6 +1309,7 @@ impl SbfBlockParse for BaseVectorCartBlock {
 
 /// Base vector info in local geodetic coordinates
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BaseVectorGeodInfo {
     pub nr_sv: u8,
     error: u8,
@@ -1614,46 +1337,22 @@ impl BaseVectorGeodInfo {
     }
 
     pub fn de_m(&self) -> Option<f64> {
-        if self.de_m == F64_DNU {
-            None
-        } else {
-            Some(self.de_m)
-        }
+        f64_or_none(self.de_m)
     }
     pub fn dn_m(&self) -> Option<f64> {
-        if self.dn_m == F64_DNU {
-            None
-        } else {
-            Some(self.dn_m)
-        }
+        f64_or_none(self.dn_m)
     }
     pub fn du_m(&self) -> Option<f64> {
-        if self.du_m == F64_DNU {
-            None
-        } else {
-            Some(self.du_m)
-        }
+        f64_or_none(self.du_m)
     }
     pub fn dve_mps(&self) -> Option<f32> {
-        if self.dve_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dve_mps)
-        }
+        f32_or_none(self.dve_mps)
     }
     pub fn dvn_mps(&self) -> Option<f32> {
-        if self.dvn_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dvn_mps)
-        }
+        f32_or_none(self.dvn_mps)
     }
     pub fn dvu_mps(&self) -> Option<f32> {
-        if self.dvu_mps == F32_DNU {
-            None
-        } else {
-            Some(self.dvu_mps)
-        }
+        f32_or_none(self.dvu_mps)
     }
 
     pub fn azimuth_deg(&self) -> Option<f64> {
@@ -1682,6 +1381,7 @@ impl BaseVectorGeodInfo {
 
 /// BaseVectorGeod block (Block ID 4028)
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BaseVectorGeodBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1704,10 +1404,8 @@ impl BaseVectorGeodBlock {
     }
 }
 
-impl SbfBlockParse for BaseVectorGeodBlock {
-    const BLOCK_ID: u16 = block_ids::BASE_VECTOR_GEOD;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BaseVectorGeodBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("BaseVectorGeod too short".into()));
         }
@@ -1721,12 +1419,14 @@ impl SbfBlockParse for BaseVectorGeodBlock {
             ));
         }
 
-        let mut vectors = Vec::new();
+        let mut vectors = Vec::with_capacity(n);
         let mut offset = 14;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "BaseVectorGeod sub-block exceeds declared length".into(),
+                ));
             }
 
             let nr_sv = data[offset];
@@ -1784,6 +1484,7 @@ impl SbfBlockParse for BaseVectorGeodBlock {
 
 /// SBAS GEO satellite correction sub-block.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoCorrectionsSatCorr {
     pub svid: u8,
     pub iode: u8,
@@ -1806,109 +1507,49 @@ pub struct GeoCorrectionsSatCorr {
 
 impl GeoCorrectionsSatCorr {
     pub fn prc_m(&self) -> Option<f32> {
-        if self.prc_m == F32_DNU {
-            None
-        } else {
-            Some(self.prc_m)
-        }
+        f32_or_none(self.prc_m)
     }
     pub fn corr_age_fc_seconds(&self) -> Option<f32> {
-        if self.corr_age_fc_s == F32_DNU {
-            None
-        } else {
-            Some(self.corr_age_fc_s)
-        }
+        f32_or_none(self.corr_age_fc_s)
     }
     pub fn delta_x_m(&self) -> Option<f32> {
-        if self.delta_x_m == F32_DNU {
-            None
-        } else {
-            Some(self.delta_x_m)
-        }
+        f32_or_none(self.delta_x_m)
     }
     pub fn delta_y_m(&self) -> Option<f32> {
-        if self.delta_y_m == F32_DNU {
-            None
-        } else {
-            Some(self.delta_y_m)
-        }
+        f32_or_none(self.delta_y_m)
     }
     pub fn delta_z_m(&self) -> Option<f32> {
-        if self.delta_z_m == F32_DNU {
-            None
-        } else {
-            Some(self.delta_z_m)
-        }
+        f32_or_none(self.delta_z_m)
     }
     pub fn delta_clock_m(&self) -> Option<f32> {
-        if self.delta_clock_m == F32_DNU {
-            None
-        } else {
-            Some(self.delta_clock_m)
-        }
+        f32_or_none(self.delta_clock_m)
     }
     pub fn corr_age_lt_seconds(&self) -> Option<f32> {
-        if self.corr_age_lt_s == F32_DNU {
-            None
-        } else {
-            Some(self.corr_age_lt_s)
-        }
+        f32_or_none(self.corr_age_lt_s)
     }
     pub fn iono_pp_lat_rad(&self) -> Option<f32> {
-        if self.iono_pp_lat_rad == F32_DNU {
-            None
-        } else {
-            Some(self.iono_pp_lat_rad)
-        }
+        f32_or_none(self.iono_pp_lat_rad)
     }
     pub fn iono_pp_lon_rad(&self) -> Option<f32> {
-        if self.iono_pp_lon_rad == F32_DNU {
-            None
-        } else {
-            Some(self.iono_pp_lon_rad)
-        }
+        f32_or_none(self.iono_pp_lon_rad)
     }
     pub fn slant_iono_m(&self) -> Option<f32> {
-        if self.slant_iono_m == F32_DNU {
-            None
-        } else {
-            Some(self.slant_iono_m)
-        }
+        f32_or_none(self.slant_iono_m)
     }
     pub fn corr_age_iono_seconds(&self) -> Option<f32> {
-        if self.corr_age_iono_s == F32_DNU {
-            None
-        } else {
-            Some(self.corr_age_iono_s)
-        }
+        f32_or_none(self.corr_age_iono_s)
     }
     pub fn var_flt_m2(&self) -> Option<f32> {
-        if self.var_flt_m2 == F32_DNU || self.var_flt_m2 < 0.0 {
-            None
-        } else {
-            Some(self.var_flt_m2)
-        }
+        f32_or_none(self.var_flt_m2).filter(|&v| v >= 0.0)
     }
     pub fn var_uire_m2(&self) -> Option<f32> {
-        if self.var_uire_m2 == F32_DNU || self.var_uire_m2 < 0.0 {
-            None
-        } else {
-            Some(self.var_uire_m2)
-        }
+        f32_or_none(self.var_uire_m2).filter(|&v| v >= 0.0)
     }
     pub fn var_air_m2(&self) -> Option<f32> {
-        if self.var_air_m2 == F32_DNU || self.var_air_m2 < 0.0 {
-            None
-        } else {
-            Some(self.var_air_m2)
-        }
+        f32_or_none(self.var_air_m2).filter(|&v| v >= 0.0)
     }
     pub fn var_tropo_m2(&self) -> Option<f32> {
-        if self.var_tropo_m2 == F32_DNU || self.var_tropo_m2 < 0.0 {
-            None
-        } else {
-            Some(self.var_tropo_m2)
-        }
+        f32_or_none(self.var_tropo_m2).filter(|&v| v >= 0.0)
     }
 }
 
@@ -1916,6 +1557,7 @@ impl GeoCorrectionsSatCorr {
 ///
 /// SBAS GEO satellite corrections: fast, long-term, ionosphere, variances.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoCorrectionsBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1937,10 +1579,8 @@ impl GeoCorrectionsBlock {
     }
 }
 
-impl SbfBlockParse for GeoCorrectionsBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_CORRECTIONS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoCorrectionsBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("GEOCorrections too short".into()));
         }
@@ -1955,12 +1595,14 @@ impl SbfBlockParse for GeoCorrectionsBlock {
             ));
         }
 
-        let mut sat_corrections = Vec::new();
+        let mut sat_corrections = Vec::with_capacity(n);
         let mut offset = 14;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "GeoCorrections sub-block exceeds declared length".into(),
+                ));
             }
 
             let svid = data[offset];
@@ -2029,6 +1671,7 @@ impl SbfBlockParse for GeoCorrectionsBlock {
 ///
 /// Base station ECEF coordinates for differential correction.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BaseStationBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2053,32 +1696,18 @@ impl BaseStationBlock {
     }
 
     pub fn x_m(&self) -> Option<f64> {
-        if self.x_m == F64_DNU {
-            None
-        } else {
-            Some(self.x_m)
-        }
+        f64_or_none(self.x_m)
     }
     pub fn y_m(&self) -> Option<f64> {
-        if self.y_m == F64_DNU {
-            None
-        } else {
-            Some(self.y_m)
-        }
+        f64_or_none(self.y_m)
     }
     pub fn z_m(&self) -> Option<f64> {
-        if self.z_m == F64_DNU {
-            None
-        } else {
-            Some(self.z_m)
-        }
+        f64_or_none(self.z_m)
     }
 }
 
-impl SbfBlockParse for BaseStationBlock {
-    const BLOCK_ID: u16 = block_ids::BASE_STATION;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BaseStationBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 42 {
             return Err(SbfError::ParseError("BaseStation too short".into()));
         }
@@ -2114,6 +1743,7 @@ impl SbfBlockParse for BaseStationBlock {
 ///
 /// Position covariance matrix in ECEF Cartesian coordinates.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PosCovCartesianBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2160,38 +1790,22 @@ impl PosCovCartesianBlock {
 
     /// Get X position standard deviation in meters
     pub fn x_std_m(&self) -> Option<f32> {
-        if self.cov_xx == F32_DNU || self.cov_xx < 0.0 {
-            None
-        } else {
-            Some(self.cov_xx.sqrt())
-        }
+        std_dev_or_none(self.cov_xx)
     }
 
     /// Get Y position standard deviation in meters
     pub fn y_std_m(&self) -> Option<f32> {
-        if self.cov_yy == F32_DNU || self.cov_yy < 0.0 {
-            None
-        } else {
-            Some(self.cov_yy.sqrt())
-        }
+        std_dev_or_none(self.cov_yy)
     }
 
     /// Get Z position standard deviation in meters
     pub fn z_std_m(&self) -> Option<f32> {
-        if self.cov_zz == F32_DNU || self.cov_zz < 0.0 {
-            None
-        } else {
-            Some(self.cov_zz.sqrt())
-        }
+        std_dev_or_none(self.cov_zz)
     }
 
     /// Get clock bias standard deviation in meters
     pub fn clock_std_m(&self) -> Option<f32> {
-        if self.cov_bb == F32_DNU || self.cov_bb < 0.0 {
-            None
-        } else {
-            Some(self.cov_bb.sqrt())
-        }
+        std_dev_or_none(self.cov_bb)
     }
 }
 
@@ -2204,12 +1818,20 @@ impl PosCovCartesianBlock {
 /// Internal PVT support parameters. Per SBF spec, contains TOW and WNc.
 /// Full payload layout is not in public domain; this parses the common header.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PvtSupportBlock {
     tow_ms: u32,
     wnc: u16,
+    pub revision: u8,
+    payload: Vec<u8>,
 }
 
 impl PvtSupportBlock {
+    /// Undocumented bytes after the time header, including padding.
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
     pub fn tow_seconds(&self) -> f64 {
         self.tow_ms as f64 * 0.001
     }
@@ -2221,15 +1843,14 @@ impl PvtSupportBlock {
     }
 }
 
-impl SbfBlockParse for PvtSupportBlock {
-    const BLOCK_ID: u16 = block_ids::PVT_SUPPORT;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 12 {
-            return Err(SbfError::ParseError("PVTSupport too short".into()));
-        }
-
+impl DecodeFields for PvtSupportBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        let payload = data
+            .get(12..)
+            .ok_or_else(|| SbfError::ParseError("PVTSupport too short".into()))?;
         Ok(Self {
+            revision: header.block_rev,
+            payload: payload.to_vec(),
             tow_ms: header.tow_ms,
             wnc: header.wnc,
         })
@@ -2241,7 +1862,9 @@ impl SbfBlockParse for PvtSupportBlock {
 /// The public reference guide does not document the payload layout. This preserves the raw
 /// payload bytes after the time header.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PvtSupportABlock {
+    pub revision: u8,
     tow_ms: u32,
     wnc: u16,
     payload: Vec<u8>,
@@ -2262,28 +1885,23 @@ impl PvtSupportABlock {
     }
 }
 
-impl SbfBlockParse for PvtSupportABlock {
-    const BLOCK_ID: u16 = block_ids::PVT_SUPPORT_A;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 12 || data.len() < data_len {
+impl DecodeFields for PvtSupportABlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 12 {
             return Err(SbfError::ParseError("PVTSupportA too short".into()));
         }
 
         Ok(Self {
             tow_ms: header.tow_ms,
             wnc: header.wnc,
-            payload: data[12..data_len].to_vec(),
+            revision: header.block_rev,
+            payload: data[12..].to_vec(),
         })
     }
 }
 
-impl SbfBlockParse for PosCovCartesianBlock {
-    const BLOCK_ID: u16 = block_ids::POS_COV_CARTESIAN;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for PosCovCartesianBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 54 {
             return Err(SbfError::ParseError("PosCovCartesian too short".into()));
         }
@@ -2329,6 +1947,7 @@ impl SbfBlockParse for PosCovCartesianBlock {
 ///
 /// Position covariance matrix in geodetic coordinates.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PosCovGeodeticBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2375,36 +1994,22 @@ impl PosCovGeodeticBlock {
 
     /// Get latitude standard deviation in meters
     pub fn lat_std_m(&self) -> Option<f32> {
-        if self.cov_lat_lat == F32_DNU || self.cov_lat_lat < 0.0 {
-            None
-        } else {
-            Some(self.cov_lat_lat.sqrt())
-        }
+        std_dev_or_none(self.cov_lat_lat)
     }
 
     /// Get longitude standard deviation in meters
     pub fn lon_std_m(&self) -> Option<f32> {
-        if self.cov_lon_lon == F32_DNU || self.cov_lon_lon < 0.0 {
-            None
-        } else {
-            Some(self.cov_lon_lon.sqrt())
-        }
+        std_dev_or_none(self.cov_lon_lon)
     }
 
     /// Get height standard deviation in meters
     pub fn height_std_m(&self) -> Option<f32> {
-        if self.cov_h_h == F32_DNU || self.cov_h_h < 0.0 {
-            None
-        } else {
-            Some(self.cov_h_h.sqrt())
-        }
+        std_dev_or_none(self.cov_h_h)
     }
 }
 
-impl SbfBlockParse for PosCovGeodeticBlock {
-    const BLOCK_ID: u16 = block_ids::POS_COV_GEODETIC;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for PosCovGeodeticBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 54 {
             return Err(SbfError::ParseError("PosCovGeodetic too short".into()));
         }
@@ -2450,6 +2055,7 @@ impl SbfBlockParse for PosCovGeodeticBlock {
 ///
 /// Velocity covariance matrix in geodetic coordinates.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct VelCovGeodeticBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2496,36 +2102,22 @@ impl VelCovGeodeticBlock {
 
     /// Get north velocity standard deviation in m/s
     pub fn vn_std_mps(&self) -> Option<f32> {
-        if self.cov_vn_vn == F32_DNU || self.cov_vn_vn < 0.0 {
-            None
-        } else {
-            Some(self.cov_vn_vn.sqrt())
-        }
+        std_dev_or_none(self.cov_vn_vn)
     }
 
     /// Get east velocity standard deviation in m/s
     pub fn ve_std_mps(&self) -> Option<f32> {
-        if self.cov_ve_ve == F32_DNU || self.cov_ve_ve < 0.0 {
-            None
-        } else {
-            Some(self.cov_ve_ve.sqrt())
-        }
+        std_dev_or_none(self.cov_ve_ve)
     }
 
     /// Get up velocity standard deviation in m/s
     pub fn vu_std_mps(&self) -> Option<f32> {
-        if self.cov_vu_vu == F32_DNU || self.cov_vu_vu < 0.0 {
-            None
-        } else {
-            Some(self.cov_vu_vu.sqrt())
-        }
+        std_dev_or_none(self.cov_vu_vu)
     }
 }
 
-impl SbfBlockParse for VelCovGeodeticBlock {
-    const BLOCK_ID: u16 = block_ids::VEL_COV_GEODETIC;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for VelCovGeodeticBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 54 {
             return Err(SbfError::ParseError("VelCovGeodetic too short".into()));
         }
@@ -2571,6 +2163,7 @@ impl SbfBlockParse for VelCovGeodeticBlock {
 ///
 /// Velocity covariance matrix in ECEF Cartesian coordinates.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct VelCovCartesianBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2617,45 +2210,27 @@ impl VelCovCartesianBlock {
 
     /// Get X velocity standard deviation in m/s
     pub fn vx_std_mps(&self) -> Option<f32> {
-        if self.cov_vx_vx == F32_DNU || self.cov_vx_vx < 0.0 {
-            None
-        } else {
-            Some(self.cov_vx_vx.sqrt())
-        }
+        std_dev_or_none(self.cov_vx_vx)
     }
 
     /// Get Y velocity standard deviation in m/s
     pub fn vy_std_mps(&self) -> Option<f32> {
-        if self.cov_vy_vy == F32_DNU || self.cov_vy_vy < 0.0 {
-            None
-        } else {
-            Some(self.cov_vy_vy.sqrt())
-        }
+        std_dev_or_none(self.cov_vy_vy)
     }
 
     /// Get Z velocity standard deviation in m/s
     pub fn vz_std_mps(&self) -> Option<f32> {
-        if self.cov_vz_vz == F32_DNU || self.cov_vz_vz < 0.0 {
-            None
-        } else {
-            Some(self.cov_vz_vz.sqrt())
-        }
+        std_dev_or_none(self.cov_vz_vz)
     }
 
     /// Get clock drift standard deviation
     pub fn clock_drift_std(&self) -> Option<f32> {
-        if self.cov_dt_dt == F32_DNU || self.cov_dt_dt < 0.0 {
-            None
-        } else {
-            Some(self.cov_dt_dt.sqrt())
-        }
+        std_dev_or_none(self.cov_dt_dt)
     }
 }
 
-impl SbfBlockParse for VelCovCartesianBlock {
-    const BLOCK_ID: u16 = block_ids::VEL_COV_CARTESIAN;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for VelCovCartesianBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 54 {
             return Err(SbfError::ParseError("VelCovCartesian too short".into()));
         }
@@ -2697,6 +2272,7 @@ impl SbfBlockParse for VelCovCartesianBlock {
 mod tests {
     use super::*;
     use crate::header::SbfHeader;
+    use crate::SbfBlockParse;
 
     fn header_for(block_id: u16, data_len: usize, tow_ms: u32, wnc: u16) -> SbfHeader {
         SbfHeader {
@@ -2731,6 +2307,7 @@ mod tests {
     #[test]
     fn test_pvt_sat_cartesian_accessors() {
         let sat = PvtSatCartesianSatPos {
+            delays: None,
             svid: 12,
             freq_nr: 1,
             iode: 22,
@@ -2757,6 +2334,7 @@ mod tests {
     #[test]
     fn test_pvt_sat_cartesian_dnu_handling() {
         let sat = PvtSatCartesianSatPos {
+            delays: None,
             svid: 1,
             freq_nr: 0,
             iode: 0,
@@ -2876,13 +2454,13 @@ mod tests {
 
     #[test]
     fn test_pvt_residuals_v2_parse() {
-        let mut data = vec![0u8; 15 + 12 + (2 * 8)];
+        let mut data = vec![0u8; 18 + 12 + (2 * 8)];
         data[12] = 1; // N
         data[13] = 12; // SB1Length
         data[14] = 8; // SB2Length
 
         // One SatSignalInfo with two residual entries (MeasInfo bits 2 and 4).
-        let mut offset = 15;
+        let mut offset = 18;
         data[offset] = 8; // SVID
         data[offset + 1] = 1; // FreqNr
         data[offset + 2] = 17; // Type
@@ -2905,12 +2483,14 @@ mod tests {
         data[offset + 4..offset + 6].copy_from_slice(&101_u16.to_le_bytes());
         data[offset + 6..offset + 8].copy_from_slice(&201_u16.to_le_bytes());
 
-        let header = header_for(block_ids::PVT_RESIDUALS_V2, data.len(), 654321, 2222);
+        let mut header = header_for(block_ids::PVT_RESIDUALS_V2, data.len(), 654321, 2222);
+        header.block_rev = 1;
         let block = PvtResidualsV2Block::parse(&header, &data).unwrap();
 
         assert_eq!(block.num_sat_signals(), 1);
         let sat = &block.sat_signal_info[0];
         assert_eq!(sat.svid, 8);
+        assert_eq!(sat.reference_id, 77);
         assert_eq!(sat.expected_residual_count(), 2);
         assert_eq!(sat.residuals.len(), 2);
         assert!((sat.corr_age_seconds().unwrap() - 2.5).abs() < 1e-6);
@@ -2992,6 +2572,7 @@ mod tests {
     #[test]
     fn test_dop_scaling() {
         let dop = DopBlock {
+            legacy_error: None,
             tow_ms: 0,
             wnc: 0,
             nr_sv: 10,
@@ -3356,7 +2937,7 @@ mod tests {
         let mut data = vec![0u8; 106];
         data[12] = 8;
         data[13] = 0;
-        data[14] = 0; // Reserved
+        data[93] = 0; // Reserved
 
         let x_m = 123.0_f64;
         let y_m = 456.0_f64;
@@ -3376,22 +2957,22 @@ mod tests {
         let mean_corr_age_raw = 120_u16;
         let signal_info = 0x12345678_u32;
 
-        data[15..23].copy_from_slice(&x_m.to_le_bytes());
-        data[23..31].copy_from_slice(&y_m.to_le_bytes());
-        data[31..39].copy_from_slice(&z_m.to_le_bytes());
-        data[39..47].copy_from_slice(&base_x.to_le_bytes());
-        data[47..55].copy_from_slice(&base_y.to_le_bytes());
-        data[55..63].copy_from_slice(&base_z.to_le_bytes());
-        data[63..67].copy_from_slice(&cov_xx.to_le_bytes());
-        data[67..71].copy_from_slice(&cov_yy.to_le_bytes());
-        data[71..75].copy_from_slice(&cov_zz.to_le_bytes());
-        data[75..79].copy_from_slice(&cov_xy.to_le_bytes());
-        data[79..83].copy_from_slice(&cov_xz.to_le_bytes());
-        data[83..87].copy_from_slice(&cov_yz.to_le_bytes());
-        data[87..89].copy_from_slice(&pdop_raw.to_le_bytes());
-        data[89..91].copy_from_slice(&hdop_raw.to_le_bytes());
-        data[91..93].copy_from_slice(&vdop_raw.to_le_bytes());
-        data[93] = 0;
+        data[14..22].copy_from_slice(&x_m.to_le_bytes());
+        data[22..30].copy_from_slice(&y_m.to_le_bytes());
+        data[30..38].copy_from_slice(&z_m.to_le_bytes());
+        data[38..46].copy_from_slice(&base_x.to_le_bytes());
+        data[46..54].copy_from_slice(&base_y.to_le_bytes());
+        data[54..62].copy_from_slice(&base_z.to_le_bytes());
+        data[62..66].copy_from_slice(&cov_xx.to_le_bytes());
+        data[66..70].copy_from_slice(&cov_yy.to_le_bytes());
+        data[70..74].copy_from_slice(&cov_zz.to_le_bytes());
+        data[74..78].copy_from_slice(&cov_xy.to_le_bytes());
+        data[78..82].copy_from_slice(&cov_xz.to_le_bytes());
+        data[82..86].copy_from_slice(&cov_yz.to_le_bytes());
+        data[86..88].copy_from_slice(&pdop_raw.to_le_bytes());
+        data[88..90].copy_from_slice(&hdop_raw.to_le_bytes());
+        data[90..92].copy_from_slice(&vdop_raw.to_le_bytes());
+        data[92] = 0;
         data[94] = 0;
         data[95] = 1;
         data[96] = 8;

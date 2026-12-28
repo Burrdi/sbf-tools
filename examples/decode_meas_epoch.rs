@@ -1,8 +1,9 @@
 use std::env;
 use std::error::Error;
 use std::fs::File;
+use std::io::{self, BufWriter, Write};
 
-use sbf_tools::{MeasEpochBlock, MeasExtraBlock, SbfBlock, SbfReader};
+use sbf_tools::{block_ids, MeasEpochBlock, MeasExtraBlock, SbfBlock, SbfReader};
 
 #[derive(Default)]
 struct EpochBundle {
@@ -18,11 +19,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut current_key: Option<(u16, u32)> = None;
     let mut bundle = EpochBundle::default();
 
-    while let Some(block) = reader.read_block()? {
+    let mut out = BufWriter::new(io::stdout().lock());
+    while let Some(frame) = reader.read_frame()? {
+        if !matches!(
+            frame.header().block_id,
+            block_ids::MEAS_EPOCH | block_ids::MEAS_EXTRA | block_ids::END_OF_MEAS
+        ) {
+            continue;
+        }
+        let block = frame.decode()?;
         if let SbfBlock::MeasEpoch(epoch) = &block {
             if epoch.is_scrambled() {
                 if current_key != epoch.epoch_key() {
-                    emit_bundle(&mut bundle);
+                    emit_bundle(&mut bundle, &mut out)?;
                     current_key = None;
                 }
                 eprintln!(
@@ -39,18 +48,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => None,
         };
         if key.is_none() && matches!(&block, SbfBlock::MeasEpoch(_) | SbfBlock::MeasExtra(_)) {
-            emit_bundle(&mut bundle);
+            emit_bundle(&mut bundle, &mut out)?;
             current_key = None;
             if let SbfBlock::MeasEpoch(epoch) = block {
                 bundle.epoch = Some(epoch);
-                emit_bundle(&mut bundle);
+                emit_bundle(&mut bundle, &mut out)?;
             }
             continue;
         }
 
         if let Some(key) = key {
             if current_key.is_some() && current_key != Some(key) {
-                emit_bundle(&mut bundle);
+                emit_bundle(&mut bundle, &mut out)?;
             }
             current_key = Some(key);
         }
@@ -59,36 +68,32 @@ fn main() -> Result<(), Box<dyn Error>> {
             SbfBlock::MeasEpoch(value) => bundle.epoch = Some(value),
             SbfBlock::MeasExtra(value) => bundle.extra = Some(value),
             SbfBlock::EndOfMeas(_) => {
-                emit_bundle(&mut bundle);
+                emit_bundle(&mut bundle, &mut out)?;
                 current_key = None;
             }
             _ => {}
         }
     }
 
-    emit_bundle(&mut bundle);
+    emit_bundle(&mut bundle, &mut out)?;
+    out.flush()?;
     Ok(())
 }
 
-fn emit_bundle(bundle: &mut EpochBundle) {
+fn emit_bundle(bundle: &mut EpochBundle, out: &mut impl Write) -> io::Result<()> {
     let Some(epoch) = bundle.epoch.take() else {
         bundle.extra = None;
-        return;
+        return Ok(());
     };
 
-    for measurement in &epoch.measurements {
-        let extra = bundle
-            .extra
-            .as_ref()
-            .and_then(|value| epoch.matching_extra_channel(value, measurement));
-
+    for (measurement, extra) in epoch.measurements_with_extra(bundle.extra.as_ref()) {
         let refined_cn0_dbhz = measurement.cn0_dbhz_opt().map(|cn0| {
             cn0 + extra
                 .and_then(|channel| channel.cn0_high_res_dbhz_offset())
                 .unwrap_or(0.0)
         });
 
-        println!(
+        writeln!(out,
             "WNc={} TOW={} satellite={} signal={} antenna={} channel={} PR={:?}m L={:?}cycles D={:?}Hz CN0={:?}dB-Hz raw={:?}",
             epoch.wnc(),
             epoch.tow_ms(),
@@ -101,8 +106,9 @@ fn emit_bundle(bundle: &mut EpochBundle) {
             measurement.doppler_hz_opt(),
             refined_cn0_dbhz,
             measurement.raw(),
-        );
+        )?;
     }
 
     bundle.extra = None;
+    Ok(())
 }

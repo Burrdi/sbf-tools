@@ -17,6 +17,7 @@ pub const MIN_BLOCK_LENGTH: u16 = 8;
 
 /// SBF block header
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SbfHeader {
     /// CRC-16 checksum
     pub crc: u16,
@@ -48,17 +49,22 @@ impl SbfHeader {
             });
         }
 
-        let crc = u16::from_le_bytes([data[0], data[1]]);
-        let id_rev = u16::from_le_bytes([data[2], data[3]]);
         let length = u16::from_le_bytes([data[4], data[5]]);
-
-        let block_id = id_rev & 0x1FFF;
-        let block_rev = ((id_rev >> 13) & 0x07) as u8;
-
         // Validate length
         if length < MIN_BLOCK_LENGTH || (length & 0x03) != 0 {
             return Err(SbfError::InvalidLength(length));
         }
+
+        Ok(Self::from_valid_length(data, length))
+    }
+
+    #[inline]
+    pub(crate) fn from_valid_length(data: &[u8], length: u16) -> Self {
+        let crc = u16::from_le_bytes([data[0], data[1]]);
+        let id_rev = u16::from_le_bytes([data[2], data[3]]);
+
+        let block_id = id_rev & 0x1FFF;
+        let block_rev = ((id_rev >> 13) & 0x07) as u8;
 
         // Length includes sync bytes; data starts at the CRC and may span multiple blocks.
         let (tow_ms, wnc) = if length >= 14 && data.len() >= 12 {
@@ -70,14 +76,14 @@ impl SbfHeader {
             (0xFFFFFFFF, 0xFFFF)
         };
 
-        Ok(Self {
+        Self {
             crc,
             block_id,
             block_rev,
             length,
             tow_ms,
             wnc,
-        })
+        }
     }
 
     /// Parse header from complete block data (including sync bytes)
@@ -111,6 +117,9 @@ impl SbfHeader {
     /// # Returns
     /// `Ok(())` if CRC is valid, `Err(SbfError::CrcMismatch)` otherwise
     pub fn validate_crc(&self, block_data: &[u8]) -> SbfResult<()> {
+        if self.length < MIN_BLOCK_LENGTH || self.length & 3 != 0 {
+            return Err(SbfError::InvalidLength(self.length));
+        }
         let length = self.length as usize;
         if block_data.len() < length {
             return Err(SbfError::IncompleteBlock {

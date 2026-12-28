@@ -7,8 +7,7 @@
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 
-use super::block_ids;
-use super::SbfBlockParse;
+use super::DecodeFields;
 
 // ============================================================================
 // Meas3Ranges (4109)
@@ -16,6 +15,7 @@ use super::SbfBlockParse;
 
 /// Meas3Ranges block — code, phase, and CN0 (packed satellite data).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Meas3RangesBlock {
     tow_ms: u32,
     wnc: u16,
@@ -75,17 +75,8 @@ impl Meas3RangesBlock {
     }
 }
 
-impl SbfBlockParse for Meas3RangesBlock {
-    const BLOCK_ID: u16 = block_ids::MEAS3_RANGES;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let full_len = header.length as usize;
-        if data.len() < full_len.saturating_sub(2) {
-            return Err(SbfError::IncompleteBlock {
-                needed: full_len,
-                have: data.len() + 2,
-            });
-        }
+impl DecodeFields for Meas3RangesBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 18 {
             return Err(SbfError::ParseError("Meas3Ranges too short".into()));
         }
@@ -117,15 +108,17 @@ impl SbfBlockParse for Meas3RangesBlock {
 macro_rules! impl_meas3_ext {
     (
         $name:ident,
-        $block_id:expr,
         $doc:literal
     ) => {
         #[doc = $doc]
         #[derive(Debug, Clone)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct $name {
             tow_ms: u32,
             wnc: u16,
+            /// Low byte of Flags, retained for compatibility.
             pub flags: u8,
+            /// High byte of Flags followed by packed data. Use [`Self::payload`] for decoding.
             pub data: Vec<u8>,
         }
 
@@ -142,24 +135,25 @@ macro_rules! impl_meas3_ext {
                 self.wnc
             }
 
+            /// The complete 16-bit wire flag field.
+            pub fn flags_raw(&self) -> u16 {
+                u16::from_le_bytes([self.flags, self.data.first().copied().unwrap_or_default()])
+            }
+
+            /// Packed companion data after both flag bytes.
+            pub fn payload(&self) -> &[u8] {
+                self.data.get(1..).unwrap_or_default()
+            }
+
             /// Antenna index from `Flags` bits 0–2.
             pub fn antenna_id(&self) -> u8 {
                 (self.flags & 0x07) as u8
             }
         }
 
-        impl SbfBlockParse for $name {
-            const BLOCK_ID: u16 = $block_id;
-
-            fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-                let full_len = header.length as usize;
-                if data.len() < full_len.saturating_sub(2) {
-                    return Err(SbfError::IncompleteBlock {
-                        needed: full_len,
-                        have: data.len() + 2,
-                    });
-                }
-                if data.len() < 13 {
+        impl DecodeFields for $name {
+            fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+                if data.len() < 14 {
                     return Err(SbfError::ParseError(
                         concat!(stringify!($name), " too short").into(),
                     ));
@@ -181,31 +175,27 @@ macro_rules! impl_meas3_ext {
 
 impl_meas3_ext!(
     Meas3Cn0HiResBlock,
-    block_ids::MEAS3_CN0_HI_RES,
     "Meas3CN0HiRes — fractional C/N0 extension (paired with Meas3Ranges)."
 );
 
 impl_meas3_ext!(
     Meas3DopplerBlock,
-    block_ids::MEAS3_DOPPLER,
     "Meas3Doppler — Doppler extension (paired with Meas3Ranges)."
 );
 
 impl_meas3_ext!(
     Meas3PpBlock,
-    block_ids::MEAS3_PP,
     "Meas3PP — post-processing flags extension (paired with Meas3Ranges)."
 );
 
 impl_meas3_ext!(
     Meas3MpBlock,
-    block_ids::MEAS3_MP,
     "Meas3MP — multipath correction extension (paired with Meas3Ranges)."
 );
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::block_ids;
     use crate::blocks::SbfBlock;
 
     /// Full SBF block: `[sync][CRC][ID][Len][TOW][WNc][body...]`. `body` starts at index 14.

@@ -9,9 +9,22 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
+      - run: cargo +1.88.0 test --all-features
+      - run: cargo +1.88.0 check --all-targets --all-features
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: stable
       RUSTDOCFLAGS: -D warnings
@@ -25,6 +38,13 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
       - run: cargo test --all-features
+      - run: cargo test --release --all-features
       - run: cargo build --examples --all-features
       - run: cargo doc --no-deps --all-features
-      - run: cargo package --all-features
+      - run: cargo package --all-features --target-dir target/package-check
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - run: cargo check --manifest-path fuzz/Cargo.toml
+      - run: cargo fmt --manifest-path tools/measure/Cargo.toml -- --check
+      - run: cargo check --manifest-path tools/measure/Cargo.toml --all-targets --features parallel,allocations
+      - run: cargo check --manifest-path tools/measure/Cargo.toml --no-default-features --features reference
+      - run: cargo clippy --manifest-path tools/measure/Cargo.toml --all-targets --all-features -- -D warnings

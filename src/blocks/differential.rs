@@ -3,8 +3,7 @@
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 
-use super::block_ids;
-use super::SbfBlockParse;
+use super::DecodeFields;
 
 // ============================================================================
 // DiffCorrIn Block
@@ -14,6 +13,7 @@ use super::SbfBlockParse;
 ///
 /// Incoming RTCM or CMR differential correction message.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DiffCorrInBlock {
     tow_ms: u32,
     wnc: u16,
@@ -37,10 +37,8 @@ impl DiffCorrInBlock {
     }
 }
 
-impl SbfBlockParse for DiffCorrInBlock {
-    const BLOCK_ID: u16 = block_ids::DIFF_CORR_IN;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for DiffCorrInBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_LEN: usize = 14;
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("DiffCorrIn too short".into()));
@@ -63,6 +61,8 @@ impl SbfBlockParse for DiffCorrInBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_ids;
+    use crate::SbfBlockParse;
 
     #[test]
     fn test_diff_corr_in_parse() {
@@ -90,7 +90,8 @@ mod tests {
         assert_eq!(block.tow_seconds(), 5.0);
         assert_eq!(block.mode, 1);
         assert_eq!(block.source, 2);
-        assert_eq!(block.message_content.len(), 6);
+        // The final two input bytes fall outside this frame.
+        assert_eq!(block.message_content.len(), 4);
         assert_eq!(block.message_content[0], 0xD3);
     }
 
@@ -100,7 +101,7 @@ mod tests {
             crc: 0,
             block_id: block_ids::DIFF_CORR_IN,
             block_rev: 0,
-            length: 14,
+            length: 16,
             tow_ms: 0,
             wnc: 0,
         };

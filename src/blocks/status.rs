@@ -1,15 +1,14 @@
 //! Status and miscellaneous blocks
 
+use super::dnu::{
+    degrees_or_none, f32_or_none, f64_or_none, u16_or_none, I16_DNU, I8_DNU, U16_DNU,
+};
+#[cfg(test)]
+use super::dnu::{F32_DNU, F64_DNU};
+use super::{block_ids, DecodeFields};
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 use crate::types::SatelliteId;
-
-use super::block_ids;
-use super::dnu::{f32_or_none, f64_or_none, u16_or_none, I16_DNU, I8_DNU, U16_DNU};
-use super::SbfBlockParse;
-
-#[cfg(test)]
-use super::dnu::{F32_DNU, F64_DNU};
 
 // ============================================================================
 // Constants
@@ -42,6 +41,7 @@ fn format_ip_bytes(bytes: &[u8; 16]) -> String {
 
 /// AGC (Automatic Gain Control) data for each frontend
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AgcData {
     /// Frontend identifier
     pub frontend_id: u8,
@@ -57,6 +57,7 @@ pub struct AgcData {
 ///
 /// Receiver status and health information.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReceiverStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -70,9 +71,9 @@ pub struct ReceiverStatusBlock {
     pub rx_state: u32,
     /// Receiver error bitfield
     pub rx_error: u32,
-    /// Command cyclic counter (Rev 1+)
+    /// Command cyclic counter
     cmd_count: Option<u8>,
-    /// Raw temperature byte with +100 deg C offset (Rev 1+)
+    /// Raw temperature byte with +100 deg C offset
     temperature_raw: Option<u8>,
     /// AGC data per frontend
     pub agc_data: Vec<AgcData>,
@@ -124,12 +125,9 @@ impl ReceiverStatusBlock {
     }
 }
 
-impl SbfBlockParse for ReceiverStatusBlock {
-    const BLOCK_ID: u16 = block_ids::RECEIVER_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let min_len = if header.block_rev >= 1 { 30 } else { 26 };
-        if data.len() < min_len {
+impl DecodeFields for ReceiverStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 30 {
             return Err(SbfError::ParseError("ReceiverStatus too short".into()));
         }
 
@@ -148,71 +146,32 @@ impl SbfBlockParse for ReceiverStatusBlock {
         let rx_state = u32::from_le_bytes(data[18..22].try_into().unwrap());
         let rx_error = u32::from_le_bytes(data[22..26].try_into().unwrap());
 
-        let mut cmd_count = None;
-        let mut temperature_raw = None;
-        let mut agc_data = Vec::new();
-
-        // Rev 1+ layout (documented in mosaic-X5 FW v4.15.1):
-        // 26: N, 27: SBLength, 28: CmdCount, 29: Temperature, 30+: AGCState sub-blocks
-        if header.block_rev >= 1 {
-            let n = data[26] as usize;
-            let sb_length = data[27] as usize;
-            cmd_count = Some(data[28]);
-            temperature_raw = Some(data[29]);
-
-            if n > 0 && sb_length < 4 {
+        // ReceiverStatus_2_0 and _2_1 share this prefix. ReceiverStatus_1
+        // uses wire number 5913 and has its own parser.
+        let n = data[26] as usize;
+        let stride = data[27] as usize;
+        let cmd_count = Some(data[28]);
+        let temperature_raw = Some(data[29]);
+        let agc_data = if n == 0 {
+            Vec::new()
+        } else {
+            if stride < 4 {
                 return Err(SbfError::ParseError(
                     "ReceiverStatus SBLength too small".into(),
                 ));
             }
-
-            if sb_length >= 4 {
-                let mut offset = 30;
-                for _ in 0..n {
-                    if offset + sb_length > data.len() {
-                        break;
-                    }
-
-                    agc_data.push(AgcData {
-                        frontend_id: data[offset],
-                        gain_db: data[offset + 1] as i8,
-                        sample_var: data[offset + 2],
-                        blanking_stat: data[offset + 3],
-                    });
-
-                    offset += sb_length;
-                }
-            }
-        } else if data.len() >= 28 {
-            // Legacy fallback for pre-Rev1 payloads that include N/SBLength
-            // directly followed by AGC sub-blocks.
-            let n = data[26] as usize;
-            let sb_length = data[27] as usize;
-
-            if n > 0 && sb_length < 4 {
-                return Err(SbfError::ParseError(
-                    "ReceiverStatus SBLength too small".into(),
-                ));
-            }
-
-            if sb_length >= 4 {
-                let mut offset = 28;
-                for _ in 0..n {
-                    if offset + sb_length > data.len() {
-                        break;
-                    }
-
-                    agc_data.push(AgcData {
-                        frontend_id: data[offset],
-                        gain_db: data[offset + 1] as i8,
-                        sample_var: data[offset + 2],
-                        blanking_stat: data[offset + 3],
-                    });
-
-                    offset += sb_length;
-                }
-            }
-        }
+            let rows = data.get(30..30 + n * stride).ok_or_else(|| {
+                SbfError::ParseError("ReceiverStatus AGC records truncated".into())
+            })?;
+            rows.chunks_exact(stride)
+                .map(|row| AgcData {
+                    frontend_id: row[0],
+                    gain_db: row[1] as i8,
+                    sample_var: row[2],
+                    blanking_stat: row[3],
+                })
+                .collect()
+        };
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -235,6 +194,7 @@ impl SbfBlockParse for ReceiverStatusBlock {
 
 /// Channel state information for a tracking channel
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChannelState {
     pub antenna: u8,
     pub tracking_status: u16,
@@ -242,9 +202,16 @@ pub struct ChannelState {
     pub pvt_info: u16,
 }
 
+/// The common single-antenna case requires no separate allocation.
+/// More antennas use a heap allocation and keep wire order.
+pub type ChannelStates = smallvec::SmallVec<[ChannelState; 1]>;
+
 /// Satellite tracking information
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChannelSatInfo {
+    pub rx_channel: u8,
+    pub svid_full: u16,
     /// Satellite ID
     pub sat_id: SatelliteId,
     /// Frequency number (for GLONASS, raw field value)
@@ -258,7 +225,7 @@ pub struct ChannelSatInfo {
     /// Health status
     pub health_status: u16,
     /// Channel states
-    pub states: Vec<ChannelState>,
+    pub states: ChannelStates,
 }
 
 impl ChannelSatInfo {
@@ -326,6 +293,7 @@ impl ChannelSatInfo {
 ///
 /// Detailed tracking status per channel.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChannelStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -350,10 +318,8 @@ impl ChannelStatusBlock {
     }
 }
 
-impl SbfBlockParse for ChannelStatusBlock {
-    const BLOCK_ID: u16 = block_ids::CHANNEL_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for ChannelStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 18 {
             return Err(SbfError::ParseError("ChannelStatus too short".into()));
         }
@@ -374,12 +340,14 @@ impl SbfBlockParse for ChannelStatusBlock {
             ));
         }
 
-        let mut satellites = Vec::new();
+        let mut satellites = Vec::with_capacity(n1);
         let mut offset = 18;
 
         for _ in 0..n1 {
             if offset + sb1_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "ChannelStatus sub-block exceeds declared length".into(),
+                ));
             }
 
             // Sub-block 1 structure:
@@ -400,29 +368,34 @@ impl SbfBlockParse for ChannelStatusBlock {
             let health_status = u16::from_le_bytes([data[offset + 6], data[offset + 7]]);
             let elevation_raw = data[offset + 8] as i8;
             let n2 = data[offset + 9] as usize;
+            let rx_channel = data[offset + 10];
 
             let azimuth_raw = az_rise_set & 0x01FF;
             let rise_set = ((az_rise_set >> 14) & 0x03) as u8;
 
             offset += sb1_length;
 
+            if n2 != 0 && sb2_length < 8 {
+                return Err(SbfError::ParseError(
+                    "ChannelStatus SB2Length too small".into(),
+                ));
+            }
             // Parse channel states (sub-block 2).
             // Byte 1 in each sub-block is reserved and must be skipped.
-            let mut states = Vec::new();
+            let mut states = ChannelStates::with_capacity(n2);
             for _ in 0..n2 {
                 if offset + sb2_length > data.len() {
-                    break;
+                    return Err(SbfError::ParseError(
+                        "ChannelStatus sub-block exceeds declared length".into(),
+                    ));
                 }
 
-                if sb2_length >= 8 {
-                    states.push(ChannelState {
-                        antenna: data[offset],
-                        tracking_status: u16::from_le_bytes([data[offset + 2], data[offset + 3]]),
-                        pvt_status: u16::from_le_bytes([data[offset + 4], data[offset + 5]]),
-                        pvt_info: u16::from_le_bytes([data[offset + 6], data[offset + 7]]),
-                    });
-                }
-
+                states.push(ChannelState {
+                    antenna: data[offset],
+                    tracking_status: u16::from_le_bytes([data[offset + 2], data[offset + 3]]),
+                    pvt_status: u16::from_le_bytes([data[offset + 4], data[offset + 5]]),
+                    pvt_info: u16::from_le_bytes([data[offset + 6], data[offset + 7]]),
+                });
                 offset += sb2_length;
             }
 
@@ -436,6 +409,8 @@ impl SbfBlockParse for ChannelStatusBlock {
 
             if let Some(sat_id) = sat_id {
                 satellites.push(ChannelSatInfo {
+                    rx_channel,
+                    svid_full,
                     sat_id,
                     freq_nr,
                     azimuth_raw,
@@ -461,7 +436,10 @@ impl SbfBlockParse for ChannelStatusBlock {
 
 /// Satellite visibility information
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SatVisibilityInfo {
+    /// Full identifier, present from revision 1.
+    pub svid_full: Option<u16>,
     /// Satellite ID
     pub sat_id: SatelliteId,
     /// Frequency number (for GLONASS, raw field value)
@@ -525,6 +503,7 @@ impl SatVisibilityInfo {
 ///
 /// Satellite visibility (azimuth, elevation) information.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SatVisibilityBlock {
     tow_ms: u32,
     wnc: u16,
@@ -566,10 +545,8 @@ impl SatVisibilityBlock {
     }
 }
 
-impl SbfBlockParse for SatVisibilityBlock {
-    const BLOCK_ID: u16 = block_ids::SAT_VISIBILITY;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for SatVisibilityBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("SatVisibility too short".into()));
         }
@@ -581,18 +558,20 @@ impl SbfBlockParse for SatVisibilityBlock {
         let n = data[12] as usize;
         let sb_length = data[13] as usize;
 
-        if sb_length < 8 {
+        if sb_length < 8 || (header.block_rev >= 1 && sb_length < 10) {
             return Err(SbfError::ParseError(
                 "SatVisibility SBLength too small".into(),
             ));
         }
 
-        let mut satellites = Vec::new();
+        let mut satellites = Vec::with_capacity(n);
         let mut offset = 14;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "SatVisibility sub-block exceeds declared length".into(),
+                ));
             }
 
             // Sub-block structure:
@@ -610,8 +589,16 @@ impl SbfBlockParse for SatVisibilityBlock {
             let rise_set = data[offset + 6];
             let satellite_info = data[offset + 7];
 
-            if let Some(sat_id) = SatelliteId::from_svid(svid) {
+            let svid_full = (header.block_rev >= 1)
+                .then(|| u16::from_le_bytes([data[offset + 8], data[offset + 9]]));
+            let id = if svid == 0 {
+                svid_full.and_then(|id| u8::try_from(id).ok()).unwrap_or(0)
+            } else {
+                svid
+            };
+            if let Some(sat_id) = SatelliteId::from_svid(id) {
                 satellites.push(SatVisibilityInfo {
+                    svid_full,
                     sat_id,
                     freq_nr,
                     azimuth_raw,
@@ -640,6 +627,7 @@ impl SbfBlockParse for SatVisibilityBlock {
 ///
 /// Quality indicator values (raw indicator list).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QualityIndBlock {
     tow_ms: u32,
     wnc: u16,
@@ -663,10 +651,8 @@ impl QualityIndBlock {
     }
 }
 
-impl SbfBlockParse for QualityIndBlock {
-    const BLOCK_ID: u16 = block_ids::QUALITY_IND;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for QualityIndBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("QualityInd too short".into()));
         }
@@ -709,6 +695,7 @@ impl SbfBlockParse for QualityIndBlock {
 
 /// Input link statistics entry
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InputLinkStats {
     /// Connection descriptor
     pub connection_descriptor: u8,
@@ -738,6 +725,7 @@ impl InputLinkStats {
 
 /// InputLink block (Block ID 4090)
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InputLinkBlock {
     tow_ms: u32,
     wnc: u16,
@@ -761,10 +749,8 @@ impl InputLinkBlock {
     }
 }
 
-impl SbfBlockParse for InputLinkBlock {
-    const BLOCK_ID: u16 = block_ids::INPUT_LINK;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for InputLinkBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("InputLink too short".into()));
         }
@@ -776,12 +762,14 @@ impl SbfBlockParse for InputLinkBlock {
             return Err(SbfError::ParseError("InputLink SBLength too small".into()));
         }
 
-        let mut inputs = Vec::new();
+        let mut inputs = Vec::with_capacity(n);
         let mut offset = 14;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "InputLink sub-block exceeds declared length".into(),
+                ));
             }
 
             let connection_descriptor = data[offset];
@@ -823,6 +811,7 @@ impl SbfBlockParse for InputLinkBlock {
 
 /// Output type entry
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OutputType {
     /// Output type
     pub output_type: u8,
@@ -832,6 +821,7 @@ pub struct OutputType {
 
 /// Output link statistics entry
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OutputLinkStats {
     /// Connection descriptor
     pub connection_descriptor: u8,
@@ -873,6 +863,7 @@ impl OutputLinkStats {
 
 /// OutputLink block (Block ID 4091)
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OutputLinkBlock {
     tow_ms: u32,
     wnc: u16,
@@ -896,10 +887,8 @@ impl OutputLinkBlock {
     }
 }
 
-impl SbfBlockParse for OutputLinkBlock {
-    const BLOCK_ID: u16 = block_ids::OUTPUT_LINK;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for OutputLinkBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 18 {
             return Err(SbfError::ParseError("OutputLink too short".into()));
         }
@@ -908,19 +897,21 @@ impl SbfBlockParse for OutputLinkBlock {
         let sb1_length = data[13] as usize;
         let sb2_length = data[14] as usize;
 
-        if sb1_length < 13 {
+        if sb1_length < 12 || (header.block_rev >= 1 && sb1_length < 13) {
             return Err(SbfError::ParseError(
                 "OutputLink SB1Length too small".into(),
             ));
         }
 
-        let mut outputs = Vec::new();
+        let mut outputs = Vec::with_capacity(n1);
         // Bytes 15..17 are reserved.
         let mut offset = 18;
 
         for _ in 0..n1 {
             if offset + sb1_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "OutputLink sub-block exceeds declared length".into(),
+                ));
             }
 
             let connection_descriptor = data[offset];
@@ -929,15 +920,26 @@ impl SbfBlockParse for OutputLinkBlock {
             let bytes_produced =
                 u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap());
             let bytes_sent = u32::from_le_bytes(data[offset + 8..offset + 12].try_into().unwrap());
-            let nr_clients = data[offset + 12];
+            let nr_clients = if sb1_length >= 13 {
+                data[offset + 12]
+            } else {
+                0
+            };
 
             offset += sb1_length;
 
-            let mut output_types = Vec::new();
+            if n2 > 0 && sb2_length < 2 {
+                return Err(SbfError::ParseError(
+                    "OutputLink SB2Length too small".into(),
+                ));
+            }
+            let mut output_types = Vec::with_capacity(n2);
             if sb2_length >= 2 {
                 for _ in 0..n2 {
                     if offset + sb2_length > data.len() {
-                        break;
+                        return Err(SbfError::ParseError(
+                            "OutputLink sub-block exceeds declared length".into(),
+                        ));
                     }
 
                     output_types.push(OutputType {
@@ -975,6 +977,7 @@ impl SbfBlockParse for OutputLinkBlock {
 ///
 /// Ethernet IP address, gateway, MAC address, and netmask status.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IpStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -986,6 +989,8 @@ pub struct IpStatusBlock {
     pub gateway: [u8; 16],
     /// Network mask prefix length (e.g. 24 for /24)
     pub netmask_prefix: u8,
+    /// Fixed-width host name bytes from revision 1.
+    pub host_name: Option<[u8; 32]>,
 }
 
 impl IpStatusBlock {
@@ -1042,10 +1047,8 @@ impl IpStatusBlock {
     }
 }
 
-impl SbfBlockParse for IpStatusBlock {
-    const BLOCK_ID: u16 = block_ids::IP_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for IpStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_LEN: usize = 51; // 12 + 6 + 16 + 16 + 1
         if data.len() < MIN_LEN {
             return Err(SbfError::ParseError("IPStatus too short".into()));
@@ -1058,6 +1061,15 @@ impl SbfBlockParse for IpStatusBlock {
         let mut gateway = [0u8; 16];
         gateway.copy_from_slice(&data[34..50]);
         let netmask_prefix = data[50];
+        let host_name = if header.block_rev >= 1 {
+            Some(
+                data.get(54..86)
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or_else(|| SbfError::ParseError("IPStatus host name truncated".into()))?,
+            )
+        } else {
+            None
+        };
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -1066,6 +1078,7 @@ impl SbfBlockParse for IpStatusBlock {
             ip_address,
             gateway,
             netmask_prefix,
+            host_name,
         })
     }
 }
@@ -1076,6 +1089,7 @@ impl SbfBlockParse for IpStatusBlock {
 
 /// One L-band tracker entry from `LBandTrackerStatus`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LBandTrackerData {
     /// Nominal beam frequency (Hz)
     pub frequency_hz: u32,
@@ -1153,6 +1167,7 @@ impl LBandTrackerData {
 ///
 /// General L-band tracker status and per-tracker demodulator information.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LBandTrackerStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1179,13 +1194,9 @@ impl LBandTrackerStatusBlock {
     }
 }
 
-impl SbfBlockParse for LBandTrackerStatusBlock {
-    const BLOCK_ID: u16 = block_ids::LBAND_TRACKER_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 14 || data.len() < data_len {
+impl DecodeFields for LBandTrackerStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 14 {
             return Err(SbfError::ParseError("LBandTrackerStatus too short".into()));
         }
 
@@ -1205,8 +1216,10 @@ impl SbfBlockParse for LBandTrackerStatusBlock {
         let mut offset = 14usize;
 
         for _ in 0..n {
-            if offset + sb_length > data_len {
-                break;
+            if offset + sb_length > data.len() {
+                return Err(SbfError::ParseError(
+                    "LBandTrackerStatus sub-block exceeds declared length".into(),
+                ));
             }
 
             let entry = &data[offset..offset + sb_length];
@@ -1281,6 +1294,7 @@ fn field_text(bytes: &[u8]) -> String {
 ///
 /// Receiver installation metadata and RINEX header information.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReceiverSetupBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1409,10 +1423,10 @@ impl ReceiverSetupBlock {
         self.longitude_rad.and_then(f64_or_none)
     }
     pub fn latitude_deg(&self) -> Option<f64> {
-        self.latitude_rad().map(f64::to_degrees)
+        self.latitude_rad.and_then(degrees_or_none)
     }
     pub fn longitude_deg(&self) -> Option<f64> {
-        self.longitude_rad().map(f64::to_degrees)
+        self.longitude_rad.and_then(degrees_or_none)
     }
     pub fn height_m(&self) -> Option<f32> {
         self.height_m.and_then(f32_or_none)
@@ -1432,21 +1446,13 @@ impl ReceiverSetupBlock {
     }
 }
 
-impl SbfBlockParse for ReceiverSetupBlock {
-    const BLOCK_ID: u16 = block_ids::RECEIVER_SETUP;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for ReceiverSetupBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const REV0_LEN: usize = 266;
         const REV1_LEN: usize = 286;
         const REV2_LEN: usize = 326;
-        const REV3_LEN: usize = 386;
+        const REV3_LEN: usize = 366;
         const REV4_LEN: usize = 422;
-
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data.len() < data_len {
-            return Err(SbfError::ParseError("ReceiverSetup too short".into()));
-        }
 
         let required_len = match header.block_rev {
             0 => REV0_LEN,
@@ -1455,7 +1461,7 @@ impl SbfBlockParse for ReceiverSetupBlock {
             3 => REV3_LEN,
             _ => REV4_LEN,
         };
-        if data_len < required_len {
+        if data.len() < required_len {
             return Err(SbfError::ParseError("ReceiverSetup too short".into()));
         }
 
@@ -1482,15 +1488,16 @@ impl SbfBlockParse for ReceiverSetupBlock {
         } else {
             None
         };
-        let (product_name, latitude_rad, longitude_rad, height_m) = if header.block_rev >= 3 {
+        let product_name = (header.block_rev >= 3).then(|| data[326..366].to_vec());
+        let (latitude_rad, longitude_rad, height_m) = if header.block_rev >= 3 && data.len() >= 386
+        {
             (
-                Some(data[326..366].to_vec()),
                 Some(f64::from_le_bytes(data[366..374].try_into().unwrap())),
                 Some(f64::from_le_bytes(data[374..382].try_into().unwrap())),
                 Some(f32::from_le_bytes(data[382..386].try_into().unwrap())),
             )
         } else {
-            (None, None, None, None)
+            (None, None, None)
         };
         let (station_code, monument_idx, receiver_idx, country_code) = if header.block_rev >= 4 {
             (
@@ -1538,6 +1545,7 @@ impl SbfBlockParse for ReceiverSetupBlock {
 
 /// One complex baseband sample from `BBSamples`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BBSample {
     raw: u16,
 }
@@ -1562,6 +1570,7 @@ impl BBSample {
 ///
 /// Complex baseband samples for RF monitoring and spectral analysis.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BBSamplesBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1616,13 +1625,47 @@ impl BBSamplesBlock {
     }
 }
 
-impl SbfBlockParse for BBSamplesBlock {
-    const BLOCK_ID: u16 = block_ids::BB_SAMPLES;
+/// A zero-copy view into a BBSamples frame. Each two-byte sample stores
+/// the signed Q component first and the signed I component second.
+#[derive(Debug, Clone, Copy)]
+pub struct BBSamplesView<'a> {
+    pub header: SbfHeader,
+    pub info: u8,
+    pub sample_freq_hz: u32,
+    pub lo_freq_hz: u32,
+    pub words: &'a [[u8; 2]],
+    // The time correction follows all sample words. Defer loading that
+    // cache line until the caller requests it or the copy reaches it.
+    tow_delta: &'a [u8; 4],
+}
 
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 30 || data.len() < data_len {
+impl<'a> crate::SbfFrame<'a> {
+    /// Access baseband samples without copying their payload. Other block
+    /// types return `Ok(None)`. A malformed sample count returns an error.
+    pub fn bb_samples(&self) -> SbfResult<Option<BBSamplesView<'a>>> {
+        if self.header().block_id != block_ids::BB_SAMPLES {
+            return Ok(None);
+        }
+        BBSamplesView::parse(self.header(), &self.bytes()[2..]).map(Some)
+    }
+}
+
+impl<'a> BBSamplesView<'a> {
+    pub fn tow_delta_seconds(&self) -> Option<f32> {
+        f32_or_none(f32::from_le_bytes(*self.tow_delta))
+    }
+
+    /// Iterate in wire order. The words may start at an unaligned address.
+    #[inline]
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = BBSample> + 'a {
+        self.words.iter().map(|&bytes| BBSample {
+            raw: u16::from_le_bytes(bytes),
+        })
+    }
+
+    #[inline]
+    fn parse(header: &SbfHeader, data: &'a [u8]) -> SbfResult<Self> {
+        if data.len() < 30 {
             return Err(SbfError::ParseError("BBSamples too short".into()));
         }
 
@@ -1631,39 +1674,41 @@ impl SbfBlockParse for BBSamplesBlock {
         let sample_freq_hz = u32::from_le_bytes(data[18..22].try_into().unwrap());
         let lo_freq_hz = u32::from_le_bytes(data[22..26].try_into().unwrap());
 
-        let samples_len = n
-            .checked_mul(2)
-            .ok_or_else(|| SbfError::ParseError("BBSamples sample count overflow".into()))?;
-        let samples_end = 26usize
-            .checked_add(samples_len)
-            .ok_or_else(|| SbfError::ParseError("BBSamples sample data overflow".into()))?;
-        let tow_delta_end = samples_end
-            .checked_add(4)
-            .ok_or_else(|| SbfError::ParseError("BBSamples TOWDelta overflow".into()))?;
-        if tow_delta_end > data_len {
+        // The sample count is a wire u16. Compute in usize and check
+        // against the declared frame before slicing either field.
+        let samples_end = 26 + 2 * n;
+        let tow_delta_end = samples_end + 4;
+        if tow_delta_end > data.len() {
             return Err(SbfError::ParseError(
                 "BBSamples sample data exceeds block length".into(),
             ));
         }
 
         let (sample_bytes, _) = data[26..samples_end].as_chunks::<2>();
-        let samples = sample_bytes
-            .iter()
-            .map(|&bytes| BBSample {
-                raw: u16::from_le_bytes(bytes),
-            })
-            .collect();
-        let tow_delta_s = f32::from_le_bytes(data[samples_end..tow_delta_end].try_into().unwrap());
-
+        let tow_delta = data[samples_end..tow_delta_end].try_into().unwrap();
         Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            n: n as u16,
+            header: *header,
             info,
             sample_freq_hz,
             lo_freq_hz,
-            samples,
-            tow_delta_s,
+            words: sample_bytes,
+            tow_delta,
+        })
+    }
+}
+
+impl DecodeFields for BBSamplesBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        let view = BBSamplesView::parse(header, data)?;
+        Ok(Self {
+            tow_ms: header.tow_ms,
+            wnc: header.wnc,
+            n: view.words.len() as u16,
+            info: view.info,
+            sample_freq_hz: view.sample_freq_hz,
+            lo_freq_hz: view.lo_freq_hz,
+            samples: view.samples().collect(),
+            tow_delta_s: f32::from_le_bytes(*view.tow_delta),
         })
     }
 }
@@ -1676,6 +1721,7 @@ impl SbfBlockParse for BBSamplesBlock {
 ///
 /// Raw ASCII line received on a configured receiver input port.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ASCIIInBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1723,13 +1769,9 @@ impl ASCIIInBlock {
     }
 }
 
-impl SbfBlockParse for ASCIIInBlock {
-    const BLOCK_ID: u16 = block_ids::ASCII_IN;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 78 || data.len() < data_len {
+impl DecodeFields for ASCIIInBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 78 {
             return Err(SbfError::ParseError("ASCIIIn too short".into()));
         }
 
@@ -1741,7 +1783,7 @@ impl SbfBlockParse for ASCIIInBlock {
         let string_end = string_start
             .checked_add(string_len)
             .ok_or_else(|| SbfError::ParseError("ASCIIIn string length overflow".into()))?;
-        if string_end > data_len {
+        if string_end > data.len() {
             return Err(SbfError::ParseError("ASCIIIn string exceeds block".into()));
         }
 
@@ -1765,6 +1807,7 @@ impl SbfBlockParse for ASCIIInBlock {
 ///
 /// Logs command data entered by the user.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandsBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1791,20 +1834,16 @@ impl CommandsBlock {
     }
 }
 
-impl SbfBlockParse for CommandsBlock {
-    const BLOCK_ID: u16 = block_ids::COMMANDS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 14 || data.len() < data_len {
+impl DecodeFields for CommandsBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 14 {
             return Err(SbfError::ParseError("Commands too short".into()));
         }
 
         Ok(Self {
             tow_ms: header.tow_ms,
             wnc: header.wnc,
-            cmd_data: data[14..data_len].to_vec(),
+            cmd_data: data[14..].to_vec(),
         })
     }
 }
@@ -1815,6 +1854,7 @@ impl SbfBlockParse for CommandsBlock {
 
 /// One NTRIP connection slot (`NTRIPClientConnection` in SBF; server block uses the same layout).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NtripConnectionSlot {
     pub cd_index: u8,
     pub status: u8,
@@ -1858,6 +1898,7 @@ fn parse_ntrip_connection_status(data: &[u8]) -> SbfResult<(u8, u8, Vec<NtripCon
 
 /// NTRIP client connection status (Block ID 4053).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NtripClientStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1878,10 +1919,8 @@ impl NtripClientStatusBlock {
     }
 }
 
-impl SbfBlockParse for NtripClientStatusBlock {
-    const BLOCK_ID: u16 = block_ids::NTRIP_CLIENT_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for NtripClientStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         let (n, sb_length, connections) = parse_ntrip_connection_status(data)?;
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -1898,6 +1937,7 @@ impl SbfBlockParse for NtripClientStatusBlock {
 /// Uses the same binary layout as the client status block (common Septentrio pairing). If a
 /// firmware revision differs, compare with the SBF reference for your receiver.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NtripServerStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1918,10 +1958,8 @@ impl NtripServerStatusBlock {
     }
 }
 
-impl SbfBlockParse for NtripServerStatusBlock {
-    const BLOCK_ID: u16 = block_ids::NTRIP_SERVER_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for NtripServerStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         let (n, sb_length, connections) = parse_ntrip_connection_status(data)?;
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -1939,6 +1977,7 @@ impl SbfBlockParse for NtripServerStatusBlock {
 
 /// One RF mitigation band entry (`RFBand` in SBF).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RfBandEntry {
     pub frequency_hz: u32,
     pub bandwidth: u16,
@@ -1947,6 +1986,7 @@ pub struct RfBandEntry {
 
 /// RF interference mitigation status (Block ID 4092).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RfStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1957,6 +1997,16 @@ pub struct RfStatusBlock {
 }
 
 impl RfStatusBlock {
+    /// Flags byte at the start of the legacy four-byte reserved field.
+    pub fn flags(&self) -> u8 {
+        self.reserved as u8
+    }
+
+    /// Remaining reserved bytes, in wire order.
+    pub fn reserved_bytes(&self) -> [u8; 3] {
+        let [_, a, b, c] = self.reserved.to_le_bytes();
+        [a, b, c]
+    }
     pub fn tow_ms(&self) -> u32 {
         self.tow_ms
     }
@@ -1968,10 +2018,8 @@ impl RfStatusBlock {
     }
 }
 
-impl SbfBlockParse for RfStatusBlock {
-    const BLOCK_ID: u16 = block_ids::RF_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for RfStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_HEADER: usize = 18;
         const MIN_SB_LENGTH: usize = 8;
         if data.len() < MIN_HEADER {
@@ -2021,6 +2069,7 @@ impl SbfBlockParse for RfStatusBlock {
 ///
 /// User comment string entered with `setObserverComment`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommentBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2051,19 +2100,15 @@ impl CommentBlock {
     }
 }
 
-impl SbfBlockParse for CommentBlock {
-    const BLOCK_ID: u16 = block_ids::COMMENT;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 14 || data.len() < data_len {
+impl DecodeFields for CommentBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 14 {
             return Err(SbfError::ParseError("Comment too short".into()));
         }
 
         let comment_len = u16::from_le_bytes([data[12], data[13]]) as usize;
         let comment_end = 14 + comment_len;
-        if comment_end > data_len {
+        if comment_end > data.len() {
             return Err(SbfError::ParseError("Comment length exceeds block".into()));
         }
 
@@ -2082,6 +2127,7 @@ impl SbfBlockParse for CommentBlock {
 
 /// RTCM datum information from the correction provider (4049).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RtcmDatumBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2110,10 +2156,8 @@ impl RtcmDatumBlock {
     }
 }
 
-impl SbfBlockParse for RtcmDatumBlock {
-    const BLOCK_ID: u16 = block_ids::RTCM_DATUM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for RtcmDatumBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 79;
         if data.len() < MIN {
             return Err(SbfError::ParseError("RTCMDatum too short".into()));
@@ -2136,6 +2180,7 @@ impl SbfBlockParse for RtcmDatumBlock {
 
 /// One `BeamInfo` entry from `LBandBeams`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LBandBeamInfo {
     pub svid: u8,
     sat_name: [u8; 9],
@@ -2158,6 +2203,7 @@ impl LBandBeamInfo {
 
 /// L-band beam list (4204).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LBandBeamsBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2178,10 +2224,8 @@ impl LBandBeamsBlock {
     }
 }
 
-impl SbfBlockParse for LBandBeamsBlock {
-    const BLOCK_ID: u16 = block_ids::LBAND_BEAMS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for LBandBeamsBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_HEADER: usize = 14;
         const MIN_SB: usize = 16;
         if data.len() < MIN_HEADER {
@@ -2224,6 +2268,7 @@ impl SbfBlockParse for LBandBeamsBlock {
 
 /// DynDNS status (4105).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DynDnsStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2251,10 +2296,8 @@ impl DynDnsStatusBlock {
     }
 }
 
-impl SbfBlockParse for DynDnsStatusBlock {
-    const BLOCK_ID: u16 = block_ids::DYN_DNS_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for DynDnsStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_V0: usize = 14;
         const MIN_V1: usize = 30;
         const MIN_V2: usize = 46;
@@ -2285,6 +2328,7 @@ impl SbfBlockParse for DynDnsStatusBlock {
 
 /// One `DiskData` entry from `DiskStatus`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DiskData {
     pub disk_id: u8,
     pub status: u8,
@@ -2307,6 +2351,7 @@ impl DiskData {
 
 /// Disk usage and status (4059).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DiskStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2328,10 +2373,8 @@ impl DiskStatusBlock {
     }
 }
 
-impl SbfBlockParse for DiskStatusBlock {
-    const BLOCK_ID: u16 = block_ids::DISK_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for DiskStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_HEADER: usize = 18;
         const MIN_SB: usize = 13;
         if data.len() < MIN_HEADER {
@@ -2382,6 +2425,7 @@ impl SbfBlockParse for DiskStatusBlock {
 
 /// One `P2PPSession` entry from `P2PPStatus`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct P2ppSession {
     pub session_id: u8,
     pub port: u8,
@@ -2391,6 +2435,7 @@ pub struct P2ppSession {
 
 /// P2PP session status (4238).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct P2ppStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2411,10 +2456,8 @@ impl P2ppStatusBlock {
     }
 }
 
-impl SbfBlockParse for P2ppStatusBlock {
-    const BLOCK_ID: u16 = block_ids::P2PP_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for P2ppStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_HEADER: usize = 14;
         const MIN_SB: usize = 4;
         if data.len() < MIN_HEADER {
@@ -2455,6 +2498,7 @@ impl SbfBlockParse for P2ppStatusBlock {
 
 /// Cosmos service status (4243).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CosmosStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2473,10 +2517,8 @@ impl CosmosStatusBlock {
     }
 }
 
-impl SbfBlockParse for CosmosStatusBlock {
-    const BLOCK_ID: u16 = block_ids::COSMOS_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for CosmosStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 13 {
             return Err(SbfError::ParseError("CosmosStatus too short".into()));
         }
@@ -2494,6 +2536,7 @@ impl SbfBlockParse for CosmosStatusBlock {
 
 /// Receiver activity log entry (4103).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RxMessageBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2522,18 +2565,14 @@ impl RxMessageBlock {
     }
 }
 
-impl SbfBlockParse for RxMessageBlock {
-    const BLOCK_ID: u16 = block_ids::RX_MESSAGE;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 22 || data.len() < data_len {
+impl DecodeFields for RxMessageBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 22 {
             return Err(SbfError::ParseError("RxMessage too short".into()));
         }
         let string_len = u16::from_le_bytes(data[18..20].try_into().unwrap()) as usize;
         let end = 22 + string_len;
-        if end > data_len {
+        if end > data.len() {
             return Err(SbfError::ParseError(
                 "RxMessage length exceeds block".into(),
             ));
@@ -2552,6 +2591,7 @@ impl SbfBlockParse for RxMessageBlock {
 
 /// Encapsulated non-SBF output message (4097).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EncapsulatedOutputBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2575,18 +2615,14 @@ impl EncapsulatedOutputBlock {
     }
 }
 
-impl SbfBlockParse for EncapsulatedOutputBlock {
-    const BLOCK_ID: u16 = block_ids::ENCAPSULATED_OUTPUT;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 18 || data.len() < data_len {
+impl DecodeFields for EncapsulatedOutputBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 18 {
             return Err(SbfError::ParseError("EncapsulatedOutput too short".into()));
         }
         let payload_len = u16::from_le_bytes(data[14..16].try_into().unwrap()) as usize;
         let end = 18 + payload_len;
-        if end > data_len {
+        if end > data.len() {
             return Err(SbfError::ParseError(
                 "EncapsulatedOutput payload exceeds block".into(),
             ));
@@ -2603,6 +2639,7 @@ impl SbfBlockParse for EncapsulatedOutputBlock {
 
 /// GIS action entry (4106).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GisActionBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2633,18 +2670,14 @@ impl GisActionBlock {
     }
 }
 
-impl SbfBlockParse for GisActionBlock {
-    const BLOCK_ID: u16 = block_ids::GIS_ACTION;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 26 || data.len() < data_len {
+impl DecodeFields for GisActionBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 26 {
             return Err(SbfError::ParseError("GISAction too short".into()));
         }
         let comment_len = u16::from_le_bytes(data[12..14].try_into().unwrap()) as usize;
         let end = 26 + comment_len;
-        if end > data_len {
+        if end > data.len() {
             return Err(SbfError::ParseError(
                 "GISAction comment exceeds block".into(),
             ));
@@ -2665,6 +2698,7 @@ impl SbfBlockParse for GisActionBlock {
 
 /// One `DatabaseStatus` entry from `GISStatus`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GisDatabaseStatus {
     pub database: u8,
     pub online_status: u8,
@@ -2675,6 +2709,7 @@ pub struct GisDatabaseStatus {
 
 /// GIS database status (4107).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GisStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -2695,10 +2730,8 @@ impl GisStatusBlock {
     }
 }
 
-impl SbfBlockParse for GisStatusBlock {
-    const BLOCK_ID: u16 = block_ids::GIS_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GisStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN_HEADER: usize = 14;
         const MIN_SB: usize = 12;
         if data.len() < MIN_HEADER {
@@ -2744,6 +2777,7 @@ mod tests {
     use crate::blocks::SbfBlock;
     use crate::header::{SbfHeader, SBF_SYNC};
     use crate::types::Constellation;
+    use crate::SbfBlockParse;
 
     fn header_for(block_id: u16, data_len: usize, tow_ms: u32, wnc: u16) -> SbfHeader {
         SbfHeader {
@@ -2759,6 +2793,7 @@ mod tests {
     #[test]
     fn test_sat_visibility_elevation() {
         let info = SatVisibilityInfo {
+            svid_full: None,
             sat_id: SatelliteId::new(Constellation::GPS, 1),
             freq_nr: 0,
             azimuth_raw: 18000,  // 180.00 degrees
@@ -2776,13 +2811,15 @@ mod tests {
     #[test]
     fn test_channel_sat_info_dnu_handling() {
         let info = ChannelSatInfo {
+            rx_channel: 0,
+            svid_full: 0,
             sat_id: SatelliteId::new(Constellation::GPS, 1),
             freq_nr: 0,
             azimuth_raw: 511,
             rise_set: 3,
             elevation_raw: I8_DNU,
             health_status: 0,
-            states: Vec::new(),
+            states: ChannelStates::new(),
         };
 
         assert_eq!(info.azimuth_raw(), 511);
@@ -2864,6 +2901,7 @@ mod tests {
     #[test]
     fn test_sat_visibility_invalid() {
         let info = SatVisibilityInfo {
+            svid_full: None,
             sat_id: SatelliteId::new(Constellation::GPS, 1),
             freq_nr: 0,
             azimuth_raw: 65535,
@@ -3132,14 +3170,14 @@ mod tests {
     }
 
     #[test]
-    fn test_tracking_status_sbf_block_parse() {
+    fn channel_status_dispatches_both_record_levels() {
         // 2 sync + 12 header + 3 base fields + 3 reserved + 12 sat info + 8 state info = 40
         let total_len = 40usize;
         let mut data = vec![0u8; total_len];
 
         data[0..2].copy_from_slice(&SBF_SYNC);
         data[2..4].copy_from_slice(&0_u16.to_le_bytes()); // CRC (unused)
-        data[4..6].copy_from_slice(&block_ids::TRACKING_STATUS.to_le_bytes()); // ID/Rev
+        data[4..6].copy_from_slice(&block_ids::CHANNEL_STATUS.to_le_bytes()); // ID/Rev
         data[6..8].copy_from_slice(&(total_len as u16).to_le_bytes()); // Length
         data[8..12].copy_from_slice(&12345_u32.to_le_bytes()); // TOW
         data[12..14].copy_from_slice(&2045_u16.to_le_bytes()); // WNc
@@ -3173,9 +3211,9 @@ mod tests {
 
         let (block, used) = SbfBlock::parse(&data).unwrap();
         assert_eq!(used, total_len);
-        assert_eq!(block.block_id(), block_ids::TRACKING_STATUS);
+        assert_eq!(block.block_id(), block_ids::CHANNEL_STATUS);
         match block {
-            SbfBlock::TrackingStatus(tracking) => {
+            SbfBlock::ChannelStatus(tracking) => {
                 assert_eq!(tracking.tow_ms(), 12345);
                 assert_eq!(tracking.wnc(), 2045);
                 assert_eq!(tracking.num_satellites(), 1);
@@ -3184,7 +3222,7 @@ mod tests {
                 assert_eq!(tracking.satellites[0].states[0].pvt_status, 2);
                 assert_eq!(tracking.satellites[0].states[0].pvt_info, 0x1234);
             }
-            _ => panic!("Expected TrackingStatus block"),
+            _ => panic!("Expected ChannelStatus block"),
         }
     }
 

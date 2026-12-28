@@ -3,12 +3,10 @@
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 
-use super::block_ids;
-use super::dnu::{f32_or_none, f64_or_none, u8_or_none, F32_DNU};
-use super::SbfBlockParse;
-
+use super::dnu::{f32_or_none, f64_or_none, std_dev_or_none, u8_or_none};
 #[cfg(test)]
-use super::dnu::F64_DNU;
+use super::dnu::{F32_DNU, F64_DNU};
+use super::DecodeFields;
 
 // ============================================================================
 // AttEuler Block
@@ -18,6 +16,7 @@ use super::dnu::F64_DNU;
 ///
 /// Attitude solution in Euler angles.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AttEulerBlock {
     tow_ms: u32,
     wnc: u16,
@@ -89,10 +88,8 @@ impl AttEulerBlock {
     }
 }
 
-impl SbfBlockParse for AttEulerBlock {
-    const BLOCK_ID: u16 = block_ids::ATT_EULER;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for AttEulerBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 42 {
             return Err(SbfError::ParseError("AttEuler too short".into()));
         }
@@ -147,6 +144,7 @@ impl SbfBlockParse for AttEulerBlock {
 ///
 /// Attitude covariance matrix for Euler angles.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AttCovEulerBlock {
     tow_ms: u32,
     wnc: u16,
@@ -181,32 +179,18 @@ impl AttCovEulerBlock {
     }
 
     pub fn heading_std_deg(&self) -> Option<f32> {
-        if self.cov_head_head == F32_DNU || self.cov_head_head < 0.0 {
-            None
-        } else {
-            Some(self.cov_head_head.sqrt())
-        }
+        std_dev_or_none(self.cov_head_head)
     }
     pub fn pitch_std_deg(&self) -> Option<f32> {
-        if self.cov_pitch_pitch == F32_DNU || self.cov_pitch_pitch < 0.0 {
-            None
-        } else {
-            Some(self.cov_pitch_pitch.sqrt())
-        }
+        std_dev_or_none(self.cov_pitch_pitch)
     }
     pub fn roll_std_deg(&self) -> Option<f32> {
-        if self.cov_roll_roll == F32_DNU || self.cov_roll_roll < 0.0 {
-            None
-        } else {
-            Some(self.cov_roll_roll.sqrt())
-        }
+        std_dev_or_none(self.cov_roll_roll)
     }
 }
 
-impl SbfBlockParse for AttCovEulerBlock {
-    const BLOCK_ID: u16 = block_ids::ATT_COV_EULER;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for AttCovEulerBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 38 {
             return Err(SbfError::ParseError("AttCovEuler too short".into()));
         }
@@ -247,13 +231,12 @@ impl SbfBlockParse for AttCovEulerBlock {
 // AuxAntPositions Block
 // ============================================================================
 
-// TODO(spec-audit): AuxAntPositions (5942) is not documented in the mosaic-X5
-// FW v4.15.1 guide (attitude section and block index only list AttEuler,
-// AttCovEuler and EndOfAtt). Keep this legacy parser unchanged until an
-// official layout/revision table is available.
+// Legacy layout from RxTools AuxAntPositionSub_1_0_t. Each record
+// contains a four-byte prefix and six little-endian doubles.
 
 /// Auxiliary antenna position info
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AuxAntPosition {
     pub nr_sv: u8,
     pub error: u8,
@@ -290,6 +273,7 @@ impl AuxAntPosition {
 
 /// AuxAntPositions block (Block ID 5942)
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AuxAntPositionsBlock {
     tow_ms: u32,
     wnc: u16,
@@ -312,10 +296,8 @@ impl AuxAntPositionsBlock {
     }
 }
 
-impl SbfBlockParse for AuxAntPositionsBlock {
-    const BLOCK_ID: u16 = block_ids::AUX_ANT_POSITIONS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for AuxAntPositionsBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 14 {
             return Err(SbfError::ParseError("AuxAntPositions too short".into()));
         }
@@ -329,12 +311,14 @@ impl SbfBlockParse for AuxAntPositionsBlock {
             ));
         }
 
-        let mut positions = Vec::new();
+        let mut positions = Vec::with_capacity(n);
         let mut offset = 14;
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "AuxAntPositions sub-block exceeds declared length".into(),
+                ));
             }
 
             let nr_sv = data[offset];
@@ -381,6 +365,7 @@ impl SbfBlockParse for AuxAntPositionsBlock {
 
 /// EndOfAtt block (Block ID 5943)
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EndOfAttBlock {
     tow_ms: u32,
     wnc: u16,
@@ -398,10 +383,8 @@ impl EndOfAttBlock {
     }
 }
 
-impl SbfBlockParse for EndOfAttBlock {
-    const BLOCK_ID: u16 = block_ids::END_OF_ATT;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for EndOfAttBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 12 {
             return Err(SbfError::ParseError("EndOfAtt too short".into()));
         }
@@ -416,7 +399,9 @@ impl SbfBlockParse for EndOfAttBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_ids;
     use crate::header::SbfHeader;
+    use crate::SbfBlockParse;
 
     fn header_for(block_id: u16, data_len: usize, tow_ms: u32, wnc: u16) -> SbfHeader {
         SbfHeader {

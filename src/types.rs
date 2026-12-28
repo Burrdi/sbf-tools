@@ -18,9 +18,9 @@ pub enum Constellation {
 }
 
 impl Constellation {
-    /// Convert GNSS ID (from SBF GNSSId field) to Constellation
+    /// Convert a legacy GNSS system number to a constellation.
+    /// For an SBF satellite ID use [`SatelliteId::from_svid`] instead.
     ///
-    /// Per SBF Reference Guide:
     /// - 0: GPS
     /// - 1: SBAS
     /// - 2: Galileo
@@ -96,10 +96,10 @@ impl SatelliteId {
     /// SVID ranges per SBF Reference Guide:
     /// - 1-37: GPS
     /// - 38-61: GLONASS (slot number = SVID - 37)
-    /// - 62: GLONASS (slot number 0)
+    /// - 62: GLONASS (unknown slot, represented as 0)
     /// - 63-68: GLONASS (slot number = SVID - 38)
     /// - 71-106: Galileo (PRN = SVID - 70)
-    /// - 107-119: L-Band (MSS) satellites
+    /// - 107-119: L-Band (MSS) satellites, retained as `Unknown(svid)`
     /// - 120-140: SBAS (PRN = SVID - 100)
     /// - 141-180: BeiDou (PRN = SVID - 140)
     /// - 181-190: QZSS (PRN = SVID - 180)
@@ -131,43 +131,26 @@ impl SatelliteId {
         Some(Self { constellation, prn })
     }
 
-    /// Convert back to SVID
+    /// Convert back to the SBF wire ID. Returns the SBF do-not-use value
+    /// (zero) for a PRN outside the constellation's range.
     pub fn to_svid(&self) -> u8 {
-        match self.constellation {
-            Constellation::GPS => self.prn,
-            Constellation::GLONASS => {
-                if self.prn == 0 {
-                    62
-                } else if self.prn <= 24 {
-                    self.prn + 37
-                } else {
-                    self.prn + 38
-                }
-            }
-            Constellation::Galileo => self.prn + 70,
-            Constellation::SBAS => {
-                if self.prn <= 40 {
-                    self.prn + 100
-                } else {
-                    self.prn + 157
-                }
-            }
-            Constellation::BeiDou => {
-                if self.prn <= 40 {
-                    self.prn + 140
-                } else {
-                    self.prn + 182
-                }
-            }
-            Constellation::QZSS => self.prn + 180,
-            Constellation::NavIC => {
-                if self.prn <= 7 {
-                    self.prn + 190
-                } else {
-                    self.prn + 208
-                }
-            }
-            Constellation::Unknown(svid) => svid,
+        use Constellation::*;
+        let prn = self.prn;
+        match (self.constellation, prn) {
+            (GPS, 1..=37) => prn,
+            (GLONASS, 0) => 62,
+            (GLONASS, 1..=24) => prn + 37,
+            (GLONASS, 25..=30) => prn + 38,
+            (Galileo, 1..=36) => prn + 70,
+            (SBAS, 20..=40) => prn + 100,
+            (SBAS, 41..=58) => prn + 157,
+            (BeiDou, 1..=40) => prn + 140,
+            (BeiDou, 41..=63) => prn + 182,
+            (QZSS, 1..=10) => prn + 180,
+            (NavIC, 1..=7) => prn + 190,
+            (NavIC, 8..=14) => prn + 208,
+            (Unknown(svid), _) => svid,
+            _ => 0,
         }
     }
 
@@ -179,7 +162,7 @@ impl SatelliteId {
 
 impl std::fmt::Display for SatelliteId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.key())
+        write!(f, "{}{:02}", self.constellation.prefix(), self.prn)
     }
 }
 
@@ -456,26 +439,47 @@ pub enum PvtMode {
     MovingBaseRtkFloat,
     Ppp,
     Unknown(u8),
+    RtkFloatWideLaneFixed,
+    Locata,
+    ExtrapolatedExternalSensors,
+    LooselyIntegrated,
+    TightlyIntegrated,
+    ExtrapolatedGnss,
 }
 
 impl PvtMode {
-    /// Decode PVT mode from mode byte (bits 0-3)
+    /// GNSS mode in bits 0 through 3. Bits 6 and 7 are independent flags.
+    /// The RxTools catalog also defines modes 9, 11 and 12 on receivers
+    /// supporting those solutions. Mode 10 denotes PPP on mosaic receivers.
     pub fn from_mode_byte(mode: u8) -> Self {
-        match mode & 0x0F {
-            0 => PvtMode::NoFix,
-            1 => PvtMode::StandAlone,
-            2 => PvtMode::Dgps,
-            3 => PvtMode::Fixed,
-            4 => PvtMode::FixedPpp,
-            5 => PvtMode::Float,
-            6 => PvtMode::FloatPpp,
-            7 => PvtMode::Sbas,
-            8 => PvtMode::RtkFixed,
-            9 => PvtMode::RtkFloat,
-            10 => PvtMode::MovingBaseRtkFixed,
-            11 => PvtMode::MovingBaseRtkFloat,
-            12 => PvtMode::Ppp,
-            n => PvtMode::Unknown(n),
+        match mode & 0x0f {
+            0 => Self::NoFix,
+            1 => Self::StandAlone,
+            2 => Self::Dgps,
+            3 => Self::Fixed,
+            4 => Self::RtkFixed,
+            5 => Self::RtkFloat,
+            6 => Self::Sbas,
+            7 => Self::MovingBaseRtkFixed,
+            8 => Self::MovingBaseRtkFloat,
+            9 => Self::FixedPpp,
+            10 => Self::Ppp,
+            11 => Self::RtkFloatWideLaneFixed,
+            12 => Self::Locata,
+            n => Self::Unknown(n),
+        }
+    }
+
+    /// Integrated GNSS/INS mode in the IntPV, IntAtt and associated covariance blocks.
+    /// A separate GNSSPVTMode field, when present, uses [`Self::from_mode_byte`].
+    pub fn from_integrated_mode_byte(mode: u8) -> Self {
+        match mode & 0x0f {
+            0 => Self::NoFix,
+            1 => Self::ExtrapolatedExternalSensors,
+            2 => Self::LooselyIntegrated,
+            3 => Self::TightlyIntegrated,
+            4 => Self::ExtrapolatedGnss,
+            n => Self::Unknown(n),
         }
     }
 
@@ -492,6 +496,7 @@ impl PvtMode {
                 | PvtMode::RtkFloat
                 | PvtMode::MovingBaseRtkFixed
                 | PvtMode::MovingBaseRtkFloat
+                | PvtMode::RtkFloatWideLaneFixed
         )
     }
 
@@ -517,6 +522,12 @@ impl std::fmt::Display for PvtMode {
             PvtMode::MovingBaseRtkFixed => "Moving Base RTK Fixed",
             PvtMode::MovingBaseRtkFloat => "Moving Base RTK Float",
             PvtMode::Ppp => "PPP",
+            PvtMode::RtkFloatWideLaneFixed => "RTK Float (wide-lane fixed)",
+            PvtMode::Locata => "Locata",
+            PvtMode::ExtrapolatedExternalSensors => "Extrapolated from external sensors",
+            PvtMode::LooselyIntegrated => "Loosely integrated GNSS/INS",
+            PvtMode::TightlyIntegrated => "Tightly integrated GNSS/INS",
+            PvtMode::ExtrapolatedGnss => "Extrapolated from GNSS",
             PvtMode::Unknown(_) => "Unknown",
         };
         write!(f, "{}", s)
@@ -532,15 +543,34 @@ pub enum PvtError {
     NotEnoughEphemerides,
     DopTooLarge,
     ResidualsTooLarge,
-    NoCovergence,
+    #[cfg_attr(feature = "serde", serde(alias = "NoCovergence"))]
+    NoConvergence,
     NotEnoughMeasurementsAfterRejection,
     PositionProhibited,
     NotEnoughDiffCorr,
     BaseStationCoordinatesUnavailable,
     Unknown(u8),
+    AmbiguitiesNotFixed,
+    UnknownDatumTransformation,
+    InsDisabled,
+    NotEnoughSensorMeasurements,
+    CalibrationInProgress,
+    AlignmentInProgress,
+    WaitingForGnssPvt,
+    FineTimeUnavailable,
+    InMotionAlignmentInProgress,
+    WaitingForGnssHeading,
+    WaitingForPpsSync,
+    StandardDeviationLimitExceeded,
+    UnsupportedInsSettings,
+    InvalidImuOrientation,
 }
 
 impl PvtError {
+    /// Original spelling retained for source compatibility with 0.5.x.
+    #[allow(non_upper_case_globals)]
+    pub const NoCovergence: Self = Self::NoConvergence;
+
     /// Decode PVT error from error byte
     pub fn from_error_byte(error: u8) -> Self {
         match error {
@@ -549,11 +579,25 @@ impl PvtError {
             2 => PvtError::NotEnoughEphemerides,
             3 => PvtError::DopTooLarge,
             4 => PvtError::ResidualsTooLarge,
-            5 => PvtError::NoCovergence,
+            5 => PvtError::NoConvergence,
             6 => PvtError::NotEnoughMeasurementsAfterRejection,
             7 => PvtError::PositionProhibited,
             8 => PvtError::NotEnoughDiffCorr,
             9 => PvtError::BaseStationCoordinatesUnavailable,
+            10 => PvtError::AmbiguitiesNotFixed,
+            17 => PvtError::UnknownDatumTransformation,
+            20 => PvtError::InsDisabled,
+            21 => PvtError::NotEnoughSensorMeasurements,
+            22 => PvtError::CalibrationInProgress,
+            23 => PvtError::AlignmentInProgress,
+            24 => PvtError::WaitingForGnssPvt,
+            27 => PvtError::FineTimeUnavailable,
+            28 => PvtError::InMotionAlignmentInProgress,
+            29 => PvtError::WaitingForGnssHeading,
+            30 => PvtError::WaitingForPpsSync,
+            31 => PvtError::StandardDeviationLimitExceeded,
+            32 => PvtError::UnsupportedInsSettings,
+            35 => PvtError::InvalidImuOrientation,
             n => PvtError::Unknown(n),
         }
     }
@@ -572,13 +616,29 @@ impl std::fmt::Display for PvtError {
             PvtError::NotEnoughEphemerides => "Not enough ephemerides",
             PvtError::DopTooLarge => "DOP too large",
             PvtError::ResidualsTooLarge => "Residuals too large",
-            PvtError::NoCovergence => "No convergence",
+            PvtError::NoConvergence => "No convergence",
             PvtError::NotEnoughMeasurementsAfterRejection => {
                 "Not enough measurements after rejection"
             }
             PvtError::PositionProhibited => "Position prohibited",
             PvtError::NotEnoughDiffCorr => "Not enough differential corrections",
             PvtError::BaseStationCoordinatesUnavailable => "Base station coordinates unavailable",
+            PvtError::AmbiguitiesNotFixed => {
+                "RTK fixed solution required but ambiguities are unresolved"
+            }
+            PvtError::UnknownDatumTransformation => "Unknown datum transformation parameters",
+            PvtError::InsDisabled => "INS integration disabled",
+            PvtError::NotEnoughSensorMeasurements => "Not enough external sensor measurements",
+            PvtError::CalibrationInProgress => "External sensor calibration in progress",
+            PvtError::AlignmentInProgress => "External sensor alignment in progress",
+            PvtError::WaitingForGnssPvt => "Waiting for GNSS PVT",
+            PvtError::FineTimeUnavailable => "Fine time unavailable",
+            PvtError::InMotionAlignmentInProgress => "In-motion alignment in progress",
+            PvtError::WaitingForGnssHeading => "Waiting for GNSS heading",
+            PvtError::WaitingForPpsSync => "Waiting for PPS synchronization",
+            PvtError::StandardDeviationLimitExceeded => "Standard deviation limit exceeded",
+            PvtError::UnsupportedInsSettings => "Unsupported INS settings",
+            PvtError::InvalidImuOrientation => "Invalid IMU orientation",
             PvtError::Unknown(_) => "Unknown",
         };
         write!(f, "{}", s)

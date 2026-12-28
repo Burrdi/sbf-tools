@@ -5,9 +5,8 @@
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 
-use super::block_ids;
 use super::dnu::{f32_or_none, f64_or_none};
-use super::SbfBlockParse;
+use super::DecodeFields;
 
 #[cfg(test)]
 use super::dnu::{F32_DNU, F64_DNU};
@@ -20,6 +19,7 @@ use super::dnu::{F32_DNU, F64_DNU};
 ///
 /// Decoded GPS navigation message (ephemeris).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GpsNavBlock {
     tow_ms: u32,
     wnc: u16,
@@ -55,9 +55,9 @@ pub struct GpsNavBlock {
     pub a_f0: f32,
     /// Sine harmonic radius correction (m)
     pub c_rs: f32,
-    /// Mean motion difference (rad/s)
+    /// Mean motion difference (semi-circles/s)
     pub delta_n: f32,
-    /// Mean anomaly at reference time (rad)
+    /// Mean anomaly at reference time (semi-circles)
     pub m_0: f64,
     /// Cosine harmonic latitude correction (rad)
     pub c_uc: f32,
@@ -71,19 +71,19 @@ pub struct GpsNavBlock {
     pub t_oe: u32,
     /// Cosine harmonic inclination correction (rad)
     pub c_ic: f32,
-    /// Right ascension at reference time (rad)
+    /// Right ascension at reference time (semi-circles)
     pub omega_0: f64,
     /// Sine harmonic inclination correction (rad)
     pub c_is: f32,
-    /// Inclination angle at reference time (rad)
+    /// Inclination angle at reference time (semi-circles)
     pub i_0: f64,
     /// Cosine harmonic radius correction (m)
     pub c_rc: f32,
-    /// Argument of perigee (rad)
+    /// Argument of perigee (semi-circles)
     pub omega: f64,
-    /// Rate of right ascension (rad/s)
+    /// Rate of right ascension (semi-circles/s)
     pub omega_dot: f32,
-    /// Rate of inclination (rad/s)
+    /// Rate of inclination (semi-circles/s)
     pub i_dot: f32,
     /// Week number of t_oc
     pub wnt_oc: u16,
@@ -107,9 +107,17 @@ impl GpsNavBlock {
         self.health == 0
     }
 
-    /// Get semi-major axis in meters
+    /// Square the raw value. Use [`Self::semi_major_axis_m_opt`] to check availability.
     pub fn semi_major_axis_m(&self) -> f64 {
         self.sqrt_a * self.sqrt_a
+    }
+
+    /// Semi-major axis in meters for a valid, finite square root.
+    pub fn semi_major_axis_m_opt(&self) -> Option<f64> {
+        f64_or_none(self.sqrt_a)
+            .filter(|&v| v >= 0.0)
+            .map(|v| v * v)
+            .filter(|v| v.is_finite())
     }
 
     /// Check if IODE values are consistent
@@ -118,10 +126,8 @@ impl GpsNavBlock {
     }
 }
 
-impl SbfBlockParse for GpsNavBlock {
-    const BLOCK_ID: u16 = block_ids::GPS_NAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GpsNavBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         // `data` starts at the CRC field, two bytes after the beginning of the
         // complete 140-byte GPSNav block.
         if data.len() < 138 {
@@ -248,6 +254,7 @@ impl SbfBlockParse for GpsNavBlock {
 ///
 /// Decoded Galileo navigation message (ephemeris).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GalNavBlock {
     tow_ms: u32,
     wnc: u16,
@@ -257,21 +264,21 @@ pub struct GalNavBlock {
     pub source: u8,
     /// Square root of semi-major axis (m^0.5)
     pub sqrt_a: f64,
-    /// Mean anomaly at reference time (rad)
+    /// Mean anomaly at reference time (semi-circles)
     pub m_0: f64,
     /// Eccentricity
     pub e: f64,
-    /// Inclination at reference time (rad)
+    /// Inclination at reference time (semi-circles)
     pub i_0: f64,
-    /// Argument of perigee (rad)
+    /// Argument of perigee (semi-circles)
     pub omega: f64,
-    /// Right ascension at reference time (rad)
+    /// Right ascension at reference time (semi-circles)
     pub omega_0: f64,
-    /// Rate of right ascension (rad/s)
+    /// Rate of right ascension (semi-circles/s)
     pub omega_dot: f32,
-    /// Rate of inclination (rad/s)
+    /// Rate of inclination (semi-circles/s)
     pub i_dot: f32,
-    /// Mean motion difference (rad/s)
+    /// Mean motion difference (semi-circles/s)
     pub delta_n: f32,
     /// Cosine harmonic latitude correction (rad)
     pub c_uc: f32,
@@ -311,6 +318,10 @@ pub struct GalNavBlock {
     pub bgd_l1e5a: f32,
     /// Broadcast Group Delay (L1/E5b)
     pub bgd_l1e5b: f32,
+    pub health_prs: u8,
+    pub sisa_l1ae6a: u8,
+    pub bgd_l1ae6a: f32,
+    pub cnav_enc: u8,
 }
 
 impl GalNavBlock {
@@ -343,17 +354,23 @@ impl GalNavBlock {
         self.source == 2
     }
 
-    /// Get semi-major axis in meters
+    /// Square the raw value. Use [`Self::semi_major_axis_m_opt`] to check availability.
     pub fn semi_major_axis_m(&self) -> f64 {
         self.sqrt_a * self.sqrt_a
     }
+
+    /// Semi-major axis in meters for a valid, finite square root.
+    pub fn semi_major_axis_m_opt(&self) -> Option<f64> {
+        f64_or_none(self.sqrt_a)
+            .filter(|&v| v >= 0.0)
+            .map(|v| v * v)
+            .filter(|v| v.is_finite())
+    }
 }
 
-impl SbfBlockParse for GalNavBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_NAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 144 {
+impl DecodeFields for GalNavBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 147 {
             return Err(SbfError::ParseError("GALNav too short".into()));
         }
 
@@ -380,14 +397,14 @@ impl SbfBlockParse for GalNavBlock {
         let a_f2 = f32::from_le_bytes(data[106..110].try_into().unwrap());
         let a_f1 = f32::from_le_bytes(data[110..114].try_into().unwrap());
         let a_f0 = f64::from_le_bytes(data[114..122].try_into().unwrap());
-        let wnt_oc = u16::from_le_bytes([data[122], data[123]]);
-        let wnt_oe = u16::from_le_bytes([data[124], data[125]]);
+        let wnt_oe = u16::from_le_bytes([data[122], data[123]]);
+        let wnt_oc = u16::from_le_bytes([data[124], data[125]]);
         let iod_nav = u16::from_le_bytes([data[126], data[127]]);
         let health_os_sol = u16::from_le_bytes([data[128], data[129]]);
-        let sisa_l1e5a = data[130];
-        let sisa_l1e5b = data[131];
-        let bgd_l1e5a = f32::from_le_bytes(data[132..136].try_into().unwrap());
-        let bgd_l1e5b = f32::from_le_bytes(data[136..140].try_into().unwrap());
+        let sisa_l1e5a = data[131];
+        let sisa_l1e5b = data[132];
+        let bgd_l1e5a = f32::from_le_bytes(data[134..138].try_into().unwrap());
+        let bgd_l1e5b = f32::from_le_bytes(data[138..142].try_into().unwrap());
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -418,6 +435,10 @@ impl SbfBlockParse for GalNavBlock {
             wnt_oe,
             iod_nav,
             health_os_sol,
+            health_prs: data[130],
+            sisa_l1ae6a: data[133],
+            bgd_l1ae6a: f32::from_le_bytes(data[142..146].try_into().unwrap()),
+            cnav_enc: data[146],
             sisa_l1e5a,
             sisa_l1e5b,
             bgd_l1e5a,
@@ -435,12 +456,14 @@ impl SbfBlockParse for GalNavBlock {
 /// Decoded GLONASS navigation message (ephemeris).
 /// GLONASS uses a different ephemeris model based on position/velocity/acceleration.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GloNavBlock {
     tow_ms: u32,
     wnc: u16,
-    /// SVID (38-61 for GLONASS)
+    /// GLONASS SVID (38 through 68, with 62 indicating an unknown slot).
     pub svid: u8,
-    /// Frequency number (-7 to +6)
+    /// Raw FreqNr byte stored as i8 for compatibility. Use
+    /// [`Self::glonass_frequency_number`] for the signed FDMA channel.
     pub freq_nr: i8,
     /// X position (km)
     pub x_km: f64,
@@ -492,6 +515,20 @@ pub struct GloNavBlock {
     pub n_t: u16,
     /// Accuracy F_T
     pub f_t: u16,
+    /// C flag introduced in revision 1.
+    pub c: Option<u8>,
+}
+
+fn scale_km(value: impl Into<f64>) -> Option<f64> {
+    let scaled = value.into() * 1000.0;
+    scaled.is_finite().then_some(scaled)
+}
+
+fn glonass_slot(svid: u8) -> u8 {
+    match crate::SatelliteId::from_svid(svid) {
+        Some(id) if id.constellation == crate::Constellation::GLONASS => id.prn,
+        _ => 0,
+    }
 }
 
 impl GloNavBlock {
@@ -505,18 +542,29 @@ impl GloNavBlock {
         self.wnc
     }
 
-    /// Get slot number (1-24)
+    /// GLONASS slot 1 through 30, or zero if unknown.
     pub fn slot(&self) -> u8 {
-        if self.svid >= 38 && self.svid <= 61 {
-            self.svid - 37
-        } else {
-            self.svid
-        }
+        glonass_slot(self.svid)
+    }
+
+    /// Signed FDMA channel (-7 through 6) when available.
+    pub fn glonass_frequency_number(&self) -> Option<i8> {
+        super::measurement::glonass_channel(self.freq_nr as u8)
     }
 
     /// Get position in meters
     pub fn position_m(&self) -> (f64, f64, f64) {
         (self.x_km * 1000.0, self.y_km * 1000.0, self.z_km * 1000.0)
+    }
+
+    /// Return the position in meters if all three components are usable.
+    pub fn position_m_opt(&self) -> Option<(f64, f64, f64)> {
+        let [x, y, z] = [self.x_km, self.y_km, self.z_km];
+        Some((
+            scale_km(f64_or_none(x)?)?,
+            scale_km(f64_or_none(y)?)?,
+            scale_km(f64_or_none(z)?)?,
+        ))
     }
 
     /// Get velocity in m/s
@@ -528,6 +576,16 @@ impl GloNavBlock {
         )
     }
 
+    /// Return the velocity in m/s if all three components are usable.
+    pub fn velocity_mps_opt(&self) -> Option<(f64, f64, f64)> {
+        let [x, y, z] = [self.dx_kmps, self.dy_kmps, self.dz_kmps];
+        Some((
+            scale_km(f32_or_none(x)?)?,
+            scale_km(f32_or_none(y)?)?,
+            scale_km(f32_or_none(z)?)?,
+        ))
+    }
+
     /// Get acceleration in m/s^2
     pub fn acceleration_mps2(&self) -> (f64, f64, f64) {
         (
@@ -537,17 +595,25 @@ impl GloNavBlock {
         )
     }
 
+    /// Return the acceleration in m/s^2 if all three components are usable.
+    pub fn acceleration_mps2_opt(&self) -> Option<(f64, f64, f64)> {
+        let [x, y, z] = [self.ddx_kmps2, self.ddy_kmps2, self.ddz_kmps2];
+        Some((
+            scale_km(f32_or_none(x)?)?,
+            scale_km(f32_or_none(y)?)?,
+            scale_km(f32_or_none(z)?)?,
+        ))
+    }
+
     /// Check if satellite is healthy
     pub fn is_healthy(&self) -> bool {
         self.b_health == 0 && self.l_health == 0
     }
 }
 
-impl SbfBlockParse for GloNavBlock {
-    const BLOCK_ID: u16 = block_ids::GLO_NAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 96 {
+impl DecodeFields for GloNavBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 94 || (header.block_rev >= 1 && data.len() < 95) {
             return Err(SbfError::ParseError("GLONav too short".into()));
         }
 
@@ -610,6 +676,7 @@ impl SbfBlockParse for GloNavBlock {
             p4,
             n_t,
             f_t,
+            c: (header.block_rev >= 1).then(|| data[94]),
         })
     }
 }
@@ -622,6 +689,7 @@ impl SbfBlockParse for GloNavBlock {
 ///
 /// Decoded GPS almanac data.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GpsAlmBlock {
     tow_ms: u32,
     wnc: u16,
@@ -631,17 +699,17 @@ pub struct GpsAlmBlock {
     pub e: f32,
     /// Almanac reference time (s)
     pub t_oa: u32,
-    /// Inclination offset (rad)
+    /// Inclination offset (semi-circles)
     pub delta_i: f32,
-    /// Rate of right ascension (rad/s)
+    /// Rate of right ascension (semi-circles/s)
     pub omega_dot: f32,
     /// Square root of semi-major axis (m^0.5)
     pub sqrt_a: f32,
-    /// Right ascension (rad)
+    /// Right ascension (semi-circles)
     pub omega_0: f32,
-    /// Argument of perigee (rad)
+    /// Argument of perigee (semi-circles)
     pub omega: f32,
-    /// Mean anomaly (rad)
+    /// Mean anomaly (semi-circles)
     pub m_0: f32,
     /// Clock drift (s/s)
     pub a_f1: f32,
@@ -675,7 +743,10 @@ impl GpsAlmBlock {
 
     /// Semi-major axis in meters (None if DNU)
     pub fn semi_major_axis_m(&self) -> Option<f32> {
-        f32_or_none(self.sqrt_a).map(|value| value * value)
+        f32_or_none(self.sqrt_a)
+            .filter(|&v| v >= 0.0)
+            .map(|value| value * value)
+            .filter(|v| v.is_finite())
     }
 
     /// Clock bias in seconds (None if DNU)
@@ -684,29 +755,27 @@ impl GpsAlmBlock {
     }
 }
 
-impl SbfBlockParse for GpsAlmBlock {
-    const BLOCK_ID: u16 = block_ids::GPS_ALM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 57 {
+impl DecodeFields for GpsAlmBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 58 {
             return Err(SbfError::ParseError("GPSAlm too short".into()));
         }
 
         let prn = data[12];
-        let e = f32::from_le_bytes(data[13..17].try_into().unwrap());
-        let t_oa = u32::from_le_bytes(data[17..21].try_into().unwrap());
-        let delta_i = f32::from_le_bytes(data[21..25].try_into().unwrap());
-        let omega_dot = f32::from_le_bytes(data[25..29].try_into().unwrap());
-        let sqrt_a = f32::from_le_bytes(data[29..33].try_into().unwrap());
-        let omega_0 = f32::from_le_bytes(data[33..37].try_into().unwrap());
-        let omega = f32::from_le_bytes(data[37..41].try_into().unwrap());
-        let m_0 = f32::from_le_bytes(data[41..45].try_into().unwrap());
-        let a_f1 = f32::from_le_bytes(data[45..49].try_into().unwrap());
-        let a_f0 = f32::from_le_bytes(data[49..53].try_into().unwrap());
-        let wn_a = data[53];
-        let as_config = data[54];
-        let health8 = data[55];
-        let health6 = data[56];
+        let e = f32::from_le_bytes(data[14..18].try_into().unwrap());
+        let t_oa = u32::from_le_bytes(data[18..22].try_into().unwrap());
+        let delta_i = f32::from_le_bytes(data[22..26].try_into().unwrap());
+        let omega_dot = f32::from_le_bytes(data[26..30].try_into().unwrap());
+        let sqrt_a = f32::from_le_bytes(data[30..34].try_into().unwrap());
+        let omega_0 = f32::from_le_bytes(data[34..38].try_into().unwrap());
+        let omega = f32::from_le_bytes(data[38..42].try_into().unwrap());
+        let m_0 = f32::from_le_bytes(data[42..46].try_into().unwrap());
+        let a_f1 = f32::from_le_bytes(data[46..50].try_into().unwrap());
+        let a_f0 = f32::from_le_bytes(data[50..54].try_into().unwrap());
+        let wn_a = data[54];
+        let as_config = data[55];
+        let health8 = data[56];
+        let health6 = data[57];
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -738,11 +807,13 @@ impl SbfBlockParse for GpsAlmBlock {
 ///
 /// GPS ionosphere parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GpsIonBlock {
     tow_ms: u32,
     wnc: u16,
     /// PRN number (1-32)
     pub prn: u8,
+    pub ion_type: u8,
     /// Ionosphere alpha parameter (s)
     pub alpha_0: f32,
     /// Ionosphere alpha parameter (s/semi-circle)
@@ -781,28 +852,27 @@ impl GpsIonBlock {
     }
 }
 
-impl SbfBlockParse for GpsIonBlock {
-    const BLOCK_ID: u16 = block_ids::GPS_ION;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 45 {
+impl DecodeFields for GpsIonBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 46 {
             return Err(SbfError::ParseError("GPSIon too short".into()));
         }
 
         let prn = data[12];
-        let alpha_0 = f32::from_le_bytes(data[13..17].try_into().unwrap());
-        let alpha_1 = f32::from_le_bytes(data[17..21].try_into().unwrap());
-        let alpha_2 = f32::from_le_bytes(data[21..25].try_into().unwrap());
-        let alpha_3 = f32::from_le_bytes(data[25..29].try_into().unwrap());
-        let beta_0 = f32::from_le_bytes(data[29..33].try_into().unwrap());
-        let beta_1 = f32::from_le_bytes(data[33..37].try_into().unwrap());
-        let beta_2 = f32::from_le_bytes(data[37..41].try_into().unwrap());
-        let beta_3 = f32::from_le_bytes(data[41..45].try_into().unwrap());
+        let alpha_0 = f32::from_le_bytes(data[14..18].try_into().unwrap());
+        let alpha_1 = f32::from_le_bytes(data[18..22].try_into().unwrap());
+        let alpha_2 = f32::from_le_bytes(data[22..26].try_into().unwrap());
+        let alpha_3 = f32::from_le_bytes(data[26..30].try_into().unwrap());
+        let beta_0 = f32::from_le_bytes(data[30..34].try_into().unwrap());
+        let beta_1 = f32::from_le_bytes(data[34..38].try_into().unwrap());
+        let beta_2 = f32::from_le_bytes(data[38..42].try_into().unwrap());
+        let beta_3 = f32::from_le_bytes(data[42..46].try_into().unwrap());
 
         Ok(Self {
             tow_ms: header.tow_ms,
             wnc: header.wnc,
             prn,
+            ion_type: data[13],
             alpha_0,
             alpha_1,
             alpha_2,
@@ -823,6 +893,7 @@ impl SbfBlockParse for GpsIonBlock {
 ///
 /// GPS to UTC conversion parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GpsUtcBlock {
     tow_ms: u32,
     wnc: u16,
@@ -866,23 +937,21 @@ impl GpsUtcBlock {
     }
 }
 
-impl SbfBlockParse for GpsUtcBlock {
-    const BLOCK_ID: u16 = block_ids::GPS_UTC;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 34 {
+impl DecodeFields for GpsUtcBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 35 {
             return Err(SbfError::ParseError("GPSUtc too short".into()));
         }
 
         let prn = data[12];
-        let a_1 = f32::from_le_bytes(data[13..17].try_into().unwrap());
-        let a_0 = f64::from_le_bytes(data[17..25].try_into().unwrap());
-        let t_ot = u32::from_le_bytes(data[25..29].try_into().unwrap());
-        let wn_t = data[29];
-        let delta_t_ls = data[30] as i8;
-        let wn_lsf = data[31];
-        let dn = data[32];
-        let delta_t_lsf = data[33] as i8;
+        let a_1 = f32::from_le_bytes(data[14..18].try_into().unwrap());
+        let a_0 = f64::from_le_bytes(data[18..26].try_into().unwrap());
+        let t_ot = u32::from_le_bytes(data[26..30].try_into().unwrap());
+        let wn_t = data[30];
+        let delta_t_ls = data[31] as i8;
+        let wn_lsf = data[32];
+        let dn = data[33];
+        let delta_t_lsf = data[34] as i8;
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -908,24 +977,26 @@ impl SbfBlockParse for GpsUtcBlock {
 ///
 /// GLONASS almanac data.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GloAlmBlock {
     tow_ms: u32,
     wnc: u16,
-    /// SVID (38-61 for GLONASS)
+    /// GLONASS SVID (38 through 68, with 62 indicating an unknown slot).
     pub svid: u8,
-    /// Frequency number (-7 to +6)
+    /// Raw FreqNr byte stored as i8 for compatibility. Use
+    /// [`Self::glonass_frequency_number`] for the signed FDMA channel.
     pub freq_nr: i8,
     /// Eccentricity
     pub epsilon: f32,
     /// Almanac reference time
     pub t_oa: u32,
-    /// Inclination correction (rad)
+    /// Inclination correction (semi-circles)
     pub delta_i: f32,
-    /// Longitude of ascending node (rad)
+    /// Longitude of ascending node (semi-circles)
     pub lambda: f32,
     /// Time of ascending node (s)
     pub t_ln: f32,
-    /// Argument of perigee (rad)
+    /// Argument of perigee (semi-circles)
     pub omega: f32,
     /// Orbit period correction (s/orbit)
     pub delta_t: f32,
@@ -956,13 +1027,14 @@ impl GloAlmBlock {
         self.wnc
     }
 
-    /// Get slot number (1-24)
+    /// GLONASS slot 1 through 30, or zero if unknown.
     pub fn slot(&self) -> u8 {
-        if self.svid >= 38 && self.svid <= 61 {
-            self.svid - 37
-        } else {
-            self.svid
-        }
+        glonass_slot(self.svid)
+    }
+
+    /// Signed FDMA channel (-7 through 6) when available.
+    pub fn glonass_frequency_number(&self) -> Option<i8> {
+        super::measurement::glonass_channel(self.freq_nr as u8)
     }
 
     pub fn eccentricity(&self) -> Option<f32> {
@@ -974,10 +1046,8 @@ impl GloAlmBlock {
     }
 }
 
-impl SbfBlockParse for GloAlmBlock {
-    const BLOCK_ID: u16 = block_ids::GLO_ALM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GloAlmBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 56 {
             return Err(SbfError::ParseError("GLOAlm too short".into()));
         }
@@ -1030,12 +1100,14 @@ impl SbfBlockParse for GloAlmBlock {
 ///
 /// GLONASS time parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GloTimeBlock {
     tow_ms: u32,
     wnc: u16,
-    /// SVID (38-61 for GLONASS)
+    /// GLONASS SVID (38 through 68, with 62 indicating an unknown slot).
     pub svid: u8,
-    /// Frequency number (-7 to +6)
+    /// Raw FreqNr byte stored as i8 for compatibility. Use
+    /// [`Self::glonass_frequency_number`] for the signed FDMA channel.
     pub freq_nr: i8,
     /// 4-year interval number
     pub n_4: u8,
@@ -1064,13 +1136,14 @@ impl GloTimeBlock {
         self.wnc
     }
 
-    /// Get slot number (1-24)
+    /// GLONASS slot 1 through 30, or zero if unknown.
     pub fn slot(&self) -> u8 {
-        if self.svid >= 38 && self.svid <= 61 {
-            self.svid - 37
-        } else {
-            self.svid
-        }
+        glonass_slot(self.svid)
+    }
+
+    /// Signed FDMA channel (-7 through 6) when available.
+    pub fn glonass_frequency_number(&self) -> Option<i8> {
+        super::measurement::glonass_channel(self.freq_nr as u8)
     }
 
     pub fn gps_glonass_offset_s(&self) -> Option<f32> {
@@ -1082,10 +1155,8 @@ impl GloTimeBlock {
     }
 }
 
-impl SbfBlockParse for GloTimeBlock {
-    const BLOCK_ID: u16 = block_ids::GLO_TIME;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GloTimeBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 38 {
             return Err(SbfError::ParseError("GLOTime too short".into()));
         }
@@ -1124,6 +1195,7 @@ impl SbfBlockParse for GloTimeBlock {
 ///
 /// Galileo almanac data.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GalAlmBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1135,17 +1207,17 @@ pub struct GalAlmBlock {
     pub e: f32,
     /// Almanac reference time (s)
     pub t_oa: u32,
-    /// Inclination offset (rad)
+    /// Inclination offset (semi-circles)
     pub delta_i: f32,
-    /// Rate of right ascension (rad/s)
+    /// Rate of right ascension (semi-circles/s)
     pub omega_dot: f32,
     /// Semi-major axis delta (m^0.5)
     pub delta_sqrt_a: f32,
-    /// Right ascension (rad)
+    /// Right ascension (semi-circles)
     pub omega_0: f32,
-    /// Argument of perigee (rad)
+    /// Argument of perigee (semi-circles)
     pub omega: f32,
-    /// Mean anomaly (rad)
+    /// Mean anomaly (semi-circles)
     pub m_0: f32,
     /// Clock drift (s/s)
     pub a_f1: f32,
@@ -1190,10 +1262,8 @@ impl GalAlmBlock {
     }
 }
 
-impl SbfBlockParse for GalAlmBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_ALM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GalAlmBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 59 {
             return Err(SbfError::ParseError("GALAlm too short".into()));
         }
@@ -1246,6 +1316,7 @@ impl SbfBlockParse for GalAlmBlock {
 ///
 /// Galileo ionosphere parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GalIonBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1289,10 +1360,8 @@ impl GalIonBlock {
     }
 }
 
-impl SbfBlockParse for GalIonBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_ION;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GalIonBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 27 {
             return Err(SbfError::ParseError("GALIon too short".into()));
         }
@@ -1325,6 +1394,7 @@ impl SbfBlockParse for GalIonBlock {
 ///
 /// Galileo UTC parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GalUtcBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1379,10 +1449,8 @@ impl GalUtcBlock {
     }
 }
 
-impl SbfBlockParse for GalUtcBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_UTC;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GalUtcBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 35 {
             return Err(SbfError::ParseError("GALUtc too short".into()));
         }
@@ -1423,6 +1491,7 @@ impl SbfBlockParse for GalUtcBlock {
 ///
 /// Galileo GST to GPS time parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GalGstGpsBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1469,10 +1538,8 @@ impl GalGstGpsBlock {
     }
 }
 
-impl SbfBlockParse for GalGstGpsBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_GST_GPS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GalGstGpsBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 27 {
             return Err(SbfError::ParseError("GALGstGps too short".into()));
         }
@@ -1503,6 +1570,7 @@ impl SbfBlockParse for GalGstGpsBlock {
 
 /// GALAuthStatus (4245) — Galileo OSNMA authentication status.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GalAuthStatusBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1536,10 +1604,8 @@ impl GalAuthStatusBlock {
     }
 }
 
-impl SbfBlockParse for GalAuthStatusBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_AUTH_STATUS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GalAuthStatusBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 50 {
             return Err(SbfError::ParseError("GALAuthStatus too short".into()));
         }
@@ -1572,6 +1638,7 @@ impl SbfBlockParse for GalAuthStatusBlock {
 ///
 /// Decoded Galileo search-and-rescue return link message (RLM).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GalSarRlmBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1628,13 +1695,9 @@ impl GalSarRlmBlock {
     }
 }
 
-impl SbfBlockParse for GalSarRlmBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_SAR_RLM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let block_len = header.length as usize;
-        let data_len = block_len.saturating_sub(2);
-        if data_len < 18 || data.len() < data_len {
+impl DecodeFields for GalSarRlmBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 18 {
             return Err(SbfError::ParseError("GALSARRLM too short".into()));
         }
 
@@ -1649,7 +1712,7 @@ impl SbfBlockParse for GalSarRlmBlock {
             _ => usize::from(rlm_length_bits).div_ceil(32),
         };
         let required_len = 18 + word_count * 4;
-        if data_len < required_len {
+        if data.len() < required_len {
             return Err(SbfError::ParseError("GALSARRLM payload too short".into()));
         }
 
@@ -1682,6 +1745,7 @@ impl SbfBlockParse for GalSarRlmBlock {
 /// Decoded GPS CNAV navigation data from L2C and/or L5 signals.
 /// Contains ephemeris from MT10/11 and clock/ISC corrections from MT30.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GpsCNavBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1818,10 +1882,8 @@ impl GpsCNavBlock {
     }
 }
 
-impl SbfBlockParse for GpsCNavBlock {
-    const BLOCK_ID: u16 = block_ids::GPS_CNAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GpsCNavBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         // Minimum size: header (12) + fields up to ISC_L5Q5 (170 bytes)
         if data.len() < 170 {
             return Err(SbfError::ParseError("GPSCNav too short".into()));
@@ -1956,6 +2018,7 @@ impl SbfBlockParse for GpsCNavBlock {
 ///
 /// BeiDou ionosphere parameters (Klobuchar coefficients) from D1/D2 nav message.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsIonBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1999,10 +2062,8 @@ impl BdsIonBlock {
     }
 }
 
-impl SbfBlockParse for BdsIonBlock {
-    const BLOCK_ID: u16 = block_ids::BDS_ION;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsIonBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         // Header (12) + PRN (1) + Reserved (1) + 8 x f32 (32) = 46 bytes minimum
         if data.len() < 46 {
             return Err(SbfError::ParseError("BDSIon too short".into()));
@@ -2055,6 +2116,7 @@ impl SbfBlockParse for BdsIonBlock {
 ///
 /// BeiDou B-CNAV1 navigation data from B1C signal.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsCNav1Block {
     tow_ms: u32,
     wnc: u16,
@@ -2182,10 +2244,8 @@ impl BdsCNav1Block {
     }
 }
 
-impl SbfBlockParse for BdsCNav1Block {
-    const BLOCK_ID: u16 = block_ids::BDS_CNAV1;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsCNav1Block {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         // Calculate minimum size based on field layout
         // Header fields (12) + PRNidx(1) + Flags(1) + t_oe(4) + A(8) + A_DOT(8) +
         // DELTA_n0(4) + DELTA_n0_DOT(4) + M_0(8) + e(8) + omega(8) + OMEGA_0(8) +
@@ -2314,824 +2374,82 @@ impl SbfBlockParse for BdsCNav1Block {
 }
 
 // ============================================================================
-// GPSRawCA Block
+// Raw navigation messages with a shared six-byte prefix after GPS time.
+// The receiver channel is the last prefix byte, before the first NAVBits word.
+// Preserve reserved fields on signals where a status byte has no meaning.
 // ============================================================================
 
-/// GPSRawCA block (Block ID 4017)
-///
-/// Raw GPS C/A navigation subframe bits (L1).
-#[derive(Debug, Clone)]
-pub struct GpsRawCaBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// Satellite ID (1-32 for GPS)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (10 × u4 = 40 bytes, 300 bits)
-    pub nav_bits: [u8; 40],
-}
-
-impl GpsRawCaBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    /// Whether CRC check passed
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    /// Raw navigation bits as slice
-    pub fn nav_bits_slice(&self) -> &[u8; 40] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GpsRawCaBlock {
-    const BLOCK_ID: u16 = block_ids::GPS_RAW_CA;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        // Header (12) + SVID(1) + CRCPassed(1) + ViterbiCount(1) + Source(1) + FreqNr(1) + NAVBits(40)
-        const MIN_LEN: usize = 57;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GPSRawCA too short".into()));
+macro_rules! raw_navigation {
+    ($name:ident, $id:ident, $size:literal) => {
+        #[doc = concat!("Raw navigation words for `", stringify!($id), "` in wire order.")]
+        #[derive(Debug, Clone)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        pub struct $name {
+            tow_ms: u32,
+            wnc: u16,
+            pub svid: u8,
+            pub crc_passed: u8,
+            pub viterbi_count: u8,
+            pub source: u8,
+            pub freq_nr: u8,
+            pub rx_channel: u8,
+            #[cfg_attr(feature = "serde", serde(with = "crate::array_serde"))]
+            pub nav_bits: [u8; $size],
         }
 
-        let mut nav_bits = [0u8; 40];
-        nav_bits.copy_from_slice(&data[17..57]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// GPSRawL2C Block
-// ============================================================================
-
-/// GPSRawL2C block (Block ID 4018)
-///
-/// Raw GPS L2C navigation frame bits.
-#[derive(Debug, Clone)]
-pub struct GpsRawL2CBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// Satellite ID (1-32 for GPS)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (10 × u4 = 40 bytes, 300 bits)
-    pub nav_bits: [u8; 40],
-}
-
-impl GpsRawL2CBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 40] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GpsRawL2CBlock {
-    const BLOCK_ID: u16 = block_ids::GPS_RAW_L2C;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 57;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GPSRawL2C too short".into()));
+        impl $name {
+            pub fn tow_seconds(&self) -> f64 {
+                self.tow_ms as f64 * 0.001
+            }
+            pub fn tow_ms(&self) -> u32 {
+                self.tow_ms
+            }
+            pub fn wnc(&self) -> u16 {
+                self.wnc
+            }
+            pub fn crc_ok(&self) -> bool {
+                self.crc_passed != 0
+            }
+            pub fn nav_bits_slice(&self) -> &[u8; $size] {
+                &self.nav_bits
+            }
         }
 
-        let mut nav_bits = [0u8; 40];
-        nav_bits.copy_from_slice(&data[17..57]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// GPSRawL5 Block
-// ============================================================================
-
-/// GPSRawL5 block (Block ID 4019)
-///
-/// Raw GPS L5 navigation frame bits.
-#[derive(Debug, Clone)]
-pub struct GpsRawL5Block {
-    tow_ms: u32,
-    wnc: u16,
-    /// Satellite ID (1-32 for GPS)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (10 × u4 = 40 bytes, 300 bits)
-    pub nav_bits: [u8; 40],
-}
-
-impl GpsRawL5Block {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 40] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GpsRawL5Block {
-    const BLOCK_ID: u16 = block_ids::GPS_RAW_L5;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 57;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GPSRawL5 too short".into()));
+        impl DecodeFields for $name {
+            fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+                if data.len() < 18 + $size {
+                    return Err(SbfError::ParseError(
+                        concat!(stringify!($id), " too short").into(),
+                    ));
+                }
+                Ok(Self {
+                    tow_ms: header.tow_ms,
+                    wnc: header.wnc,
+                    svid: data[12],
+                    crc_passed: data[13],
+                    viterbi_count: data[14],
+                    source: data[15],
+                    freq_nr: data[16],
+                    rx_channel: data[17],
+                    nav_bits: data[18..18 + $size].try_into().unwrap(),
+                })
+            }
         }
-
-        let mut nav_bits = [0u8; 40];
-        nav_bits.copy_from_slice(&data[17..57]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
+    };
 }
 
-// ============================================================================
-// GLORawCA Block
-// ============================================================================
-
-/// GLORawCA block (Block ID 4026)
-///
-/// Raw GLONASS CA navigation string bits.
-#[derive(Debug, Clone)]
-pub struct GloRawCaBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// GLONASS slot (38-61)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number (-7 to +6)
-    pub freq_nr: u8,
-    /// Raw navigation bits (3 × u4 = 12 bytes, 96 bits)
-    pub nav_bits: [u8; 12],
-}
-
-impl GloRawCaBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 12] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GloRawCaBlock {
-    const BLOCK_ID: u16 = block_ids::GLO_RAW_CA;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        // Header (12) + SVID(1) + CRCPassed(1) + ViterbiCount(1) + Source(1) + FreqNr(1) + NAVBits(12)
-        const MIN_LEN: usize = 29;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GLORawCA too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 12];
-        nav_bits.copy_from_slice(&data[17..29]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// GALRawFNAV Block
-// ============================================================================
-
-/// GALRawFNAV block (Block ID 4022)
-///
-/// Raw Galileo F/NAV navigation bits.
-#[derive(Debug, Clone)]
-pub struct GalRawFnavBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// Galileo SVID (71-102)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (8 × u4 = 32 bytes, 256 bits)
-    pub nav_bits: [u8; 32],
-}
-
-impl GalRawFnavBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 32] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GalRawFnavBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_RAW_FNAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 49;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GALRawFNAV too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 32];
-        nav_bits.copy_from_slice(&data[17..49]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// GALRawINAV Block
-// ============================================================================
-
-/// GALRawINAV block (Block ID 4023)
-///
-/// Raw Galileo I/NAV navigation bits.
-#[derive(Debug, Clone)]
-pub struct GalRawInavBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// Galileo SVID (71-102)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (8 × u4 = 32 bytes, 256 bits)
-    pub nav_bits: [u8; 32],
-}
-
-impl GalRawInavBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 32] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GalRawInavBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_RAW_INAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 49;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GALRawINAV too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 32];
-        nav_bits.copy_from_slice(&data[17..49]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// GALRawCNAV Block
-// ============================================================================
-
-/// GALRawCNAV block (Block ID 4024)
-///
-/// Raw Galileo CNAV navigation bits.
-#[derive(Debug, Clone)]
-pub struct GalRawCnavBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// Galileo SVID (71-102)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (16 × u4 = 64 bytes, 512 bits)
-    pub nav_bits: [u8; 64],
-}
-
-impl GalRawCnavBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 64] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GalRawCnavBlock {
-    const BLOCK_ID: u16 = block_ids::GAL_RAW_CNAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 81;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GALRawCNAV too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 64];
-        nav_bits.copy_from_slice(&data[17..81]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// GEORawL1 Block
-// ============================================================================
-
-/// GEORawL1 block (Block ID 4020)
-///
-/// Raw SBAS L1 navigation bits.
-#[derive(Debug, Clone)]
-pub struct GeoRawL1Block {
-    tow_ms: u32,
-    wnc: u16,
-    /// SBAS PRN (120-158)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (8 × u4 = 32 bytes, 256 bits)
-    pub nav_bits: [u8; 32],
-}
-
-impl GeoRawL1Block {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 32] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for GeoRawL1Block {
-    const BLOCK_ID: u16 = block_ids::GEO_RAW_L1;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 49;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("GEORawL1 too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 32];
-        nav_bits.copy_from_slice(&data[17..49]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// CMPRaw Block
-// ============================================================================
-
-/// CMPRaw block (Block ID 4047)
-///
-/// Raw BeiDou navigation bits.
-#[derive(Debug, Clone)]
-pub struct CmpRawBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// BeiDou SVID (141-172)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (10 × u4 = 40 bytes, 300 bits)
-    pub nav_bits: [u8; 40],
-}
-
-impl CmpRawBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 40] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for CmpRawBlock {
-    const BLOCK_ID: u16 = block_ids::CMP_RAW;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 57;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("CMPRaw too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 40];
-        nav_bits.copy_from_slice(&data[17..57]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// QZSRawL1CA Block
-// ============================================================================
-
-/// QZSRawL1CA block (Block ID 4066)
-///
-/// Raw QZSS L1 C/A navigation bits.
-#[derive(Debug, Clone)]
-pub struct QzsRawL1CaBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// QZSS SVID (181-187)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (10 × u4 = 40 bytes, 300 bits)
-    pub nav_bits: [u8; 40],
-}
-
-impl QzsRawL1CaBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 40] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for QzsRawL1CaBlock {
-    const BLOCK_ID: u16 = block_ids::QZS_RAW_L1CA;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 57;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("QZSRawL1CA too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 40];
-        nav_bits.copy_from_slice(&data[17..57]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// QZSRawL2C Block
-// ============================================================================
-
-/// QZSRawL2C block (Block ID 4067)
-///
-/// Raw QZSS L2C navigation bits.
-#[derive(Debug, Clone)]
-pub struct QzsRawL2CBlock {
-    tow_ms: u32,
-    wnc: u16,
-    /// QZSS SVID (181-187)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (10 × u4 = 40 bytes, 300 bits)
-    pub nav_bits: [u8; 40],
-}
-
-impl QzsRawL2CBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 40] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for QzsRawL2CBlock {
-    const BLOCK_ID: u16 = block_ids::QZS_RAW_L2C;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 57;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("QZSRawL2C too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 40];
-        nav_bits.copy_from_slice(&data[17..57]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
-
-// ============================================================================
-// QZSRawL5 Block
-// ============================================================================
-
-/// QZSRawL5 block (Block ID 4068)
-///
-/// Raw QZSS L5 navigation bits.
-#[derive(Debug, Clone)]
-pub struct QzsRawL5Block {
-    tow_ms: u32,
-    wnc: u16,
-    /// QZSS SVID (181-187)
-    pub svid: u8,
-    /// CRC check: 0=failed, 1=passed
-    pub crc_passed: u8,
-    /// Viterbi decoder error count
-    pub viterbi_count: u8,
-    /// Signal source
-    pub source: u8,
-    /// Frequency number
-    pub freq_nr: u8,
-    /// Raw navigation bits (10 × u4 = 40 bytes, 300 bits)
-    pub nav_bits: [u8; 40],
-}
-
-impl QzsRawL5Block {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-    pub fn crc_ok(&self) -> bool {
-        self.crc_passed != 0
-    }
-    pub fn nav_bits_slice(&self) -> &[u8; 40] {
-        &self.nav_bits
-    }
-}
-
-impl SbfBlockParse for QzsRawL5Block {
-    const BLOCK_ID: u16 = block_ids::QZS_RAW_L5;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN_LEN: usize = 57;
-        if data.len() < MIN_LEN {
-            return Err(SbfError::ParseError("QZSRawL5 too short".into()));
-        }
-
-        let mut nav_bits = [0u8; 40];
-        nav_bits.copy_from_slice(&data[17..57]);
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            svid: data[12],
-            crc_passed: data[13],
-            viterbi_count: data[14],
-            source: data[15],
-            freq_nr: data[16],
-            nav_bits,
-        })
-    }
-}
+raw_navigation!(GpsRawCaBlock, GPS_RAW_CA, 40);
+raw_navigation!(GpsRawL2CBlock, GPS_RAW_L2C, 40);
+raw_navigation!(GpsRawL5Block, GPS_RAW_L5, 40);
+raw_navigation!(GloRawCaBlock, GLO_RAW_CA, 12);
+raw_navigation!(GalRawFnavBlock, GAL_RAW_FNAV, 32);
+raw_navigation!(GalRawInavBlock, GAL_RAW_INAV, 32);
+raw_navigation!(GalRawCnavBlock, GAL_RAW_CNAV, 64);
+raw_navigation!(GeoRawL1Block, GEO_RAW_L1, 32);
+raw_navigation!(CmpRawBlock, CMP_RAW, 40);
+raw_navigation!(QzsRawL1CaBlock, QZS_RAW_L1CA, 40);
+raw_navigation!(QzsRawL2CBlock, QZS_RAW_L2C, 40);
+raw_navigation!(QzsRawL5Block, QZS_RAW_L5, 40);
 
 // ============================================================================
 // GEOIonoDelay Block
@@ -3139,6 +2457,7 @@ impl SbfBlockParse for QzsRawL5Block {
 
 /// One ionospheric delay correction entry in `GEOIonoDelay`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoIonoDelayIdc {
     /// Sequence number in the IGP mask (1..201)
     pub igp_mask_no: u8,
@@ -3164,6 +2483,7 @@ impl GeoIonoDelayIdc {
 ///
 /// SBAS MT26 ionospheric delay corrections.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoIonoDelayBlock {
     tow_ms: u32,
     wnc: u16,
@@ -3193,10 +2513,8 @@ impl GeoIonoDelayBlock {
     }
 }
 
-impl SbfBlockParse for GeoIonoDelayBlock {
-    const BLOCK_ID: u16 = block_ids::GEO_IONO_DELAY;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for GeoIonoDelayBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         // Header (12) + PRN (1) + BandNbr (1) + IODI (1) + N (1) + SBLength (1) + Reserved (1)
         if data.len() < 18 {
             return Err(SbfError::ParseError("GEOIonoDelay too short".into()));
@@ -3219,7 +2537,9 @@ impl SbfBlockParse for GeoIonoDelayBlock {
 
         for _ in 0..n {
             if offset + sb_length > data.len() {
-                break;
+                return Err(SbfError::ParseError(
+                    "GeoIonoDelay sub-block exceeds declared length".into(),
+                ));
             }
 
             let igp_mask_no = data[offset];
@@ -3250,8 +2570,10 @@ impl SbfBlockParse for GeoIonoDelayBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_ids;
     use crate::blocks::SbfBlock;
     use crate::header::{SbfHeader, SBF_SYNC};
+    use crate::SbfBlockParse;
 
     fn header_for(block_id: u16, data_len: usize, tow_ms: u32, wnc: u16) -> SbfHeader {
         SbfHeader {
@@ -3293,22 +2615,22 @@ mod tests {
 
     #[test]
     fn test_gps_alm_parse() {
-        let mut data = vec![0u8; 57];
+        let mut data = vec![0u8; 58];
         data[12] = 7;
-        data[13..17].copy_from_slice(&0.02_f32.to_le_bytes());
-        data[17..21].copy_from_slice(&1234_u32.to_le_bytes());
-        data[21..25].copy_from_slice(&0.1_f32.to_le_bytes());
-        data[25..29].copy_from_slice(&0.2_f32.to_le_bytes());
-        data[29..33].copy_from_slice(&5153.8_f32.to_le_bytes());
-        data[33..37].copy_from_slice(&1.0_f32.to_le_bytes());
-        data[37..41].copy_from_slice(&1.1_f32.to_le_bytes());
-        data[41..45].copy_from_slice(&0.5_f32.to_le_bytes());
-        data[45..49].copy_from_slice(&0.01_f32.to_le_bytes());
-        data[49..53].copy_from_slice(&0.02_f32.to_le_bytes());
-        data[53] = 12;
-        data[54] = 1;
-        data[55] = 0;
+        data[14..18].copy_from_slice(&0.02_f32.to_le_bytes());
+        data[18..22].copy_from_slice(&1234_u32.to_le_bytes());
+        data[22..26].copy_from_slice(&0.1_f32.to_le_bytes());
+        data[26..30].copy_from_slice(&0.2_f32.to_le_bytes());
+        data[30..34].copy_from_slice(&5153.8_f32.to_le_bytes());
+        data[34..38].copy_from_slice(&1.0_f32.to_le_bytes());
+        data[38..42].copy_from_slice(&1.1_f32.to_le_bytes());
+        data[42..46].copy_from_slice(&0.5_f32.to_le_bytes());
+        data[46..50].copy_from_slice(&0.01_f32.to_le_bytes());
+        data[50..54].copy_from_slice(&0.02_f32.to_le_bytes());
+        data[54] = 12;
+        data[55] = 1;
         data[56] = 0;
+        data[57] = 0;
 
         let header = header_for(block_ids::GPS_ALM, data.len(), 5000, 2001);
         let block = GpsAlmBlock::parse(&header, &data).unwrap();
@@ -3322,6 +2644,7 @@ mod tests {
     #[test]
     fn test_gps_ion_accessors() {
         let block = GpsIonBlock {
+            ion_type: 0,
             tow_ms: 2500,
             wnc: 2100,
             prn: 3,
@@ -3342,16 +2665,16 @@ mod tests {
 
     #[test]
     fn test_gps_ion_parse() {
-        let mut data = vec![0u8; 45];
+        let mut data = vec![0u8; 46];
         data[12] = 8;
-        data[13..17].copy_from_slice(&0.1_f32.to_le_bytes());
-        data[17..21].copy_from_slice(&0.2_f32.to_le_bytes());
-        data[21..25].copy_from_slice(&0.3_f32.to_le_bytes());
-        data[25..29].copy_from_slice(&0.4_f32.to_le_bytes());
-        data[29..33].copy_from_slice(&1.1_f32.to_le_bytes());
-        data[33..37].copy_from_slice(&1.2_f32.to_le_bytes());
-        data[37..41].copy_from_slice(&1.3_f32.to_le_bytes());
-        data[41..45].copy_from_slice(&1.4_f32.to_le_bytes());
+        data[14..18].copy_from_slice(&0.1_f32.to_le_bytes());
+        data[18..22].copy_from_slice(&0.2_f32.to_le_bytes());
+        data[22..26].copy_from_slice(&0.3_f32.to_le_bytes());
+        data[26..30].copy_from_slice(&0.4_f32.to_le_bytes());
+        data[30..34].copy_from_slice(&1.1_f32.to_le_bytes());
+        data[34..38].copy_from_slice(&1.2_f32.to_le_bytes());
+        data[38..42].copy_from_slice(&1.3_f32.to_le_bytes());
+        data[42..46].copy_from_slice(&1.4_f32.to_le_bytes());
 
         let header = header_for(block_ids::GPS_ION, data.len(), 8000, 2002);
         let block = GpsIonBlock::parse(&header, &data).unwrap();
@@ -3384,16 +2707,16 @@ mod tests {
 
     #[test]
     fn test_gps_utc_parse() {
-        let mut data = vec![0u8; 34];
+        let mut data = vec![0u8; 35];
         data[12] = 2;
-        data[13..17].copy_from_slice(&0.001_f32.to_le_bytes());
-        data[17..25].copy_from_slice(&(-0.5_f64).to_le_bytes());
-        data[25..29].copy_from_slice(&12345_u32.to_le_bytes());
-        data[29] = 6;
-        data[30] = 18u8;
-        data[31] = 7;
-        data[32] = 4;
-        data[33] = 19u8;
+        data[14..18].copy_from_slice(&0.001_f32.to_le_bytes());
+        data[18..26].copy_from_slice(&(-0.5_f64).to_le_bytes());
+        data[26..30].copy_from_slice(&12345_u32.to_le_bytes());
+        data[30] = 6;
+        data[31] = 18u8;
+        data[32] = 7;
+        data[33] = 4;
+        data[34] = 19u8;
 
         let header = header_for(block_ids::GPS_UTC, data.len(), 9000, 2003);
         let block = GpsUtcBlock::parse(&header, &data).unwrap();
@@ -3848,14 +3171,15 @@ mod tests {
 
     #[test]
     fn test_gps_raw_ca_parse() {
-        let header = header_for(4017, 57, 5000, 2150);
-        let mut data = vec![0u8; 57];
+        let header = header_for(4017, 58, 5000, 2150);
+        let mut data = vec![0u8; 58];
         data[12] = 12; // SVID
         data[13] = 1; // CRCPassed
         data[14] = 0; // ViterbiCount
         data[15] = 2; // Source
         data[16] = 0; // FreqNr
-        data[17..57].copy_from_slice(&[0xABu8; 40]); // NAVBits
+        data[17] = 77;
+        data[18..58].copy_from_slice(&[0xABu8; 40]); // NAVBits
 
         let block = GpsRawCaBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 5.0);
@@ -3863,23 +3187,24 @@ mod tests {
         assert_eq!(block.svid, 12);
         assert!(block.crc_ok());
         assert_eq!(block.viterbi_count, 0);
+        assert_eq!(block.rx_channel, 77);
         assert_eq!(block.nav_bits_slice()[0], 0xAB);
     }
 
     #[test]
     fn test_gps_raw_ca_too_short() {
-        let header = header_for(4017, 57, 0, 0);
+        let header = header_for(4017, 58, 0, 0);
         let data = [0u8; 50];
         assert!(GpsRawCaBlock::parse(&header, &data).is_err());
     }
 
     #[test]
     fn test_gps_raw_l2c_parse() {
-        let header = header_for(4018, 57, 6000, 2200);
-        let mut data = vec![0u8; 57];
+        let header = header_for(4018, 58, 6000, 2200);
+        let mut data = vec![0u8; 58];
         data[12] = 8;
         data[13] = 1;
-        data[17..57].copy_from_slice(&[0xCDu8; 40]);
+        data[18..58].copy_from_slice(&[0xCDu8; 40]);
 
         let block = GpsRawL2CBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 6.0);
@@ -3890,8 +3215,8 @@ mod tests {
 
     #[test]
     fn test_gps_raw_l5_parse() {
-        let header = header_for(4019, 57, 7000, 2250);
-        let mut data = vec![0u8; 57];
+        let header = header_for(4019, 58, 7000, 2250);
+        let mut data = vec![0u8; 58];
         data[12] = 15;
         data[13] = 0;
 
@@ -3903,12 +3228,12 @@ mod tests {
 
     #[test]
     fn test_glo_raw_ca_parse() {
-        let header = header_for(4026, 29, 8000, 2300);
-        let mut data = vec![0u8; 29];
+        let header = header_for(4026, 30, 8000, 2300);
+        let mut data = vec![0u8; 30];
         data[12] = 45;
         data[13] = 1;
         data[16] = 3;
-        data[17..29].copy_from_slice(&[0x12u8; 12]);
+        data[18..30].copy_from_slice(&[0x12u8; 12]);
 
         let block = GloRawCaBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 8.0);
@@ -3919,18 +3244,18 @@ mod tests {
 
     #[test]
     fn test_glo_raw_ca_too_short() {
-        let header = header_for(4026, 29, 0, 0);
+        let header = header_for(4026, 30, 0, 0);
         let data = [0u8; 25];
         assert!(GloRawCaBlock::parse(&header, &data).is_err());
     }
 
     #[test]
     fn test_gal_raw_fnav_parse() {
-        let header = header_for(4022, 49, 1000, 2100);
-        let mut data = vec![0u8; 49];
+        let header = header_for(4022, 50, 1000, 2100);
+        let mut data = vec![0u8; 50];
         data[12] = 85; // Galileo SVID
         data[13] = 1;
-        data[17..49].copy_from_slice(&[0x11u8; 32]);
+        data[18..50].copy_from_slice(&[0x11u8; 32]);
         let block = GalRawFnavBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 1.0);
         assert_eq!(block.svid, 85);
@@ -3940,8 +3265,8 @@ mod tests {
 
     #[test]
     fn test_gal_raw_inav_parse() {
-        let header = header_for(4023, 49, 2000, 2101);
-        let mut data = vec![0u8; 49];
+        let header = header_for(4023, 50, 2000, 2101);
+        let mut data = vec![0u8; 50];
         data[12] = 72;
         data[13] = 0;
         let block = GalRawInavBlock::parse(&header, &data).unwrap();
@@ -3951,10 +3276,10 @@ mod tests {
 
     #[test]
     fn test_gal_raw_cnav_parse() {
-        let header = header_for(4024, 81, 3000, 2102);
-        let mut data = vec![0u8; 81];
+        let header = header_for(4024, 82, 3000, 2102);
+        let mut data = vec![0u8; 82];
         data[12] = 90;
-        data[17..81].copy_from_slice(&[0x22u8; 64]);
+        data[18..82].copy_from_slice(&[0x22u8; 64]);
         let block = GalRawCnavBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 3.0);
         assert_eq!(block.nav_bits_slice()[63], 0x22);
@@ -3962,11 +3287,11 @@ mod tests {
 
     #[test]
     fn test_geo_raw_l1_parse() {
-        let header = header_for(4020, 49, 4000, 2103);
-        let mut data = vec![0u8; 49];
+        let header = header_for(4020, 50, 4000, 2103);
+        let mut data = vec![0u8; 50];
         data[12] = 135; // SBAS PRN
         data[13] = 1;
-        data[17..49].copy_from_slice(&[0x33u8; 32]);
+        data[18..50].copy_from_slice(&[0x33u8; 32]);
         let block = GeoRawL1Block::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 4.0);
         assert_eq!(block.svid, 135);
@@ -3974,10 +3299,10 @@ mod tests {
 
     #[test]
     fn test_cmp_raw_parse() {
-        let header = header_for(4047, 57, 5000, 2104);
-        let mut data = vec![0u8; 57];
+        let header = header_for(4047, 58, 5000, 2104);
+        let mut data = vec![0u8; 58];
         data[12] = 155; // BeiDou SVID
-        data[17..57].copy_from_slice(&[0x44u8; 40]);
+        data[18..58].copy_from_slice(&[0x44u8; 40]);
         let block = CmpRawBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 5.0);
         assert_eq!(block.nav_bits_slice()[39], 0x44);
@@ -3985,8 +3310,8 @@ mod tests {
 
     #[test]
     fn test_qzs_raw_l1ca_parse() {
-        let header = header_for(4066, 57, 6000, 2105);
-        let mut data = vec![0u8; 57];
+        let header = header_for(4066, 58, 6000, 2105);
+        let mut data = vec![0u8; 58];
         data[12] = 183; // QZSS SVID
         data[13] = 1;
         let block = QzsRawL1CaBlock::parse(&header, &data).unwrap();
@@ -3996,8 +3321,8 @@ mod tests {
 
     #[test]
     fn test_qzs_raw_l2c_parse() {
-        let header = header_for(4067, 57, 7000, 2106);
-        let mut data = vec![0u8; 57];
+        let header = header_for(4067, 58, 7000, 2106);
+        let mut data = vec![0u8; 58];
         data[12] = 186;
         let block = QzsRawL2CBlock::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 7.0);
@@ -4005,8 +3330,8 @@ mod tests {
 
     #[test]
     fn test_qzs_raw_l5_parse() {
-        let header = header_for(4068, 57, 8000, 2107);
-        let mut data = vec![0u8; 57];
+        let header = header_for(4068, 58, 8000, 2107);
+        let mut data = vec![0u8; 58];
         data[12] = 181;
         let block = QzsRawL5Block::parse(&header, &data).unwrap();
         assert_eq!(block.tow_seconds(), 8.0);
@@ -4014,7 +3339,7 @@ mod tests {
 
     #[test]
     fn test_gal_raw_fnav_too_short() {
-        let header = header_for(4022, 49, 0, 0);
+        let header = header_for(4022, 50, 0, 0);
         assert!(GalRawFnavBlock::parse(&header, &[0u8; 40]).is_err());
     }
 

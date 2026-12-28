@@ -1,0 +1,23 @@
+[package]
+name = "sbf-measure"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sbf-tools = { path = "../..", optional = true }
+baseline = { package = "sbf-tools", version = "=0.5.0", optional = true }
+
+[features]
+default = ["dep:sbf-tools"]
+reference = ["dep:baseline"]
+parallel = ["sbf-tools/parallel"]
+allocations = []
+
+[[example]]
+name = "paired"
+required-features = ["default", "reference"]
+
+[[example]]
+name = "verify"
+required-features = ["parallel"]

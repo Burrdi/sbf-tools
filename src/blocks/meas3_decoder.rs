@@ -4,8 +4,6 @@
 //! The decoder in this module follows the `sbf2asc` / `sbfread_meas.c` sources shipped with
 //! RxTools.
 
-use std::collections::HashMap;
-
 use crate::error::{SbfError, SbfResult};
 use crate::types::{SatelliteId, SignalType};
 
@@ -13,35 +11,7 @@ use super::{
     Meas3Cn0HiResBlock, Meas3DopplerBlock, Meas3MpBlock, Meas3PpBlock, Meas3RangesBlock, SbfBlock,
 };
 
-const C84: f64 = 299_792_458.0;
-const E5_FREQ: f64 = 1_191.795e6;
-const E5A_FREQ: f64 = 1_176.45e6;
-const E5B_FREQ: f64 = 1_207.14e6;
-const E6_FREQ: f64 = 1_278.75e6;
-const L1_FREQ: f64 = 1_575.42e6;
-const L2_FREQ: f64 = 1_227.60e6;
-const L5_FREQ: f64 = 1_176.45e6;
-const E2_FREQ: f64 = 1_561.098e6;
-const L1_GLO_FREQ: f64 = 1_602.00e6;
-const L2_GLO_FREQ: f64 = 1_246.00e6;
-const L3_GLO_FREQ: f64 = 1_202.025e6;
-const B3_FREQ: f64 = 1_268.52e6;
-const S1_FREQ: f64 = 2_492.028e6;
-
-const L1_WAVELENGTH: f64 = C84 / L1_FREQ;
-const L2_WAVELENGTH: f64 = C84 / L2_FREQ;
-const L3_WAVELENGTH: f64 = C84 / L3_GLO_FREQ;
-const L5_WAVELENGTH: f64 = C84 / L5_FREQ;
-const E2_WAVELENGTH: f64 = C84 / E2_FREQ;
-const E5_WAVELENGTH: f64 = C84 / E5_FREQ;
-const E5A_WAVELENGTH: f64 = C84 / E5A_FREQ;
-const E5B_WAVELENGTH: f64 = C84 / E5B_FREQ;
-const E6_WAVELENGTH: f64 = C84 / E6_FREQ;
-const B3_WAVELENGTH: f64 = C84 / B3_FREQ;
-const S1_WAVELENGTH: f64 = C84 / S1_FREQ;
-
-const F64_NOTVALID: f64 = -2e10;
-const F32_NOTVALID: f32 = -2e10;
+use super::measurement::{carrier_frequency_hz, glonass_channel, SPEED_OF_LIGHT_M_S};
 
 const MEAS3_SIG_MAX: usize = 16;
 const MEAS3_SAT_MAX: usize = 64;
@@ -83,29 +53,44 @@ impl Meas3SatSystem {
         }
     }
 
-    fn base_svid(self) -> u8 {
-        match self {
-            Self::Gps => 1,
-            Self::Glo => 38,
-            Self::Gal => 71,
-            Self::Bds => 141,
-            Self::Sbas => 120,
-            Self::Qzs => 181,
-            Self::Irn => 191,
+    // Meas3 masks are indexed by constellation PRN. SBF's compact SVID
+    // ranges are discontinuous for BDS, GLONASS, SBAS and NavIC.
+    fn satellite(self, index: u8) -> SbfResult<SatelliteId> {
+        use crate::Constellation::*;
+        let constellation = match self {
+            Self::Gps => GPS,
+            Self::Glo => GLONASS,
+            Self::Gal => Galileo,
+            Self::Bds => BeiDou,
+            Self::Sbas => SBAS,
+            Self::Qzs => QZSS,
+            Self::Irn => NavIC,
+        };
+        let prn = match self {
+            Self::Sbas => index + 20,
+            Self::Glo if index == 30 => 0,
+            _ => index + 1,
+        };
+        let id = SatelliteId::new(constellation, prn);
+        if id.to_svid() == 0 {
+            return Err(SbfError::ParseError(
+                "Meas3 satellite mask exceeds the constellation range".into(),
+            ));
         }
+        Ok(id)
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct InternalMeasurement {
     signal_index: u8,
     signal_type: SignalType,
     flags: u8,
-    pr_m: f64,
-    l_cycles: f64,
-    doppler_hz: f32,
+    pr_m: Option<f64>,
+    l_cycles: Option<f64>,
+    doppler_hz: Option<f32>,
     cn0_dbhz: f32,
-    raw_cn0_dbhz: u8,
+    raw_cn0_dbhz: Option<u8>,
     pll_timer_ms: u32,
     mp_mm: i16,
     carrier_mp_1_512c: i8,
@@ -119,11 +104,11 @@ impl Default for InternalMeasurement {
             signal_index: 0,
             signal_type: SignalType::Other(u8::MAX),
             flags: 0,
-            pr_m: F64_NOTVALID,
-            l_cycles: F64_NOTVALID,
-            doppler_hz: F32_NOTVALID,
-            cn0_dbhz: F32_NOTVALID,
-            raw_cn0_dbhz: 0,
+            pr_m: None,
+            l_cycles: None,
+            doppler_hz: None,
+            cn0_dbhz: 0.0,
+            raw_cn0_dbhz: None,
             pll_timer_ms: 0,
             mp_mm: 0,
             carrier_mp_1_512c: 0,
@@ -134,43 +119,18 @@ impl Default for InternalMeasurement {
 }
 
 impl InternalMeasurement {
-    fn into_public(self) -> Meas3Measurement {
+    fn into_public(self, cn0_adjustment: f32) -> Meas3Measurement {
+        let valid = self.flags & MEASFLAG_VALIDITY != 0;
         Meas3Measurement {
             signal_index: self.signal_index,
             signal_type: self.signal_type,
             flags: self.flags,
-            pseudorange_m: if self.flags & MEASFLAG_VALIDITY != 0 && self.pr_m != F64_NOTVALID {
-                Some(self.pr_m)
-            } else {
-                None
-            },
-            carrier_phase_cycles: if self.flags & MEASFLAG_VALIDITY != 0
-                && self.l_cycles != F64_NOTVALID
-            {
-                Some(self.l_cycles)
-            } else {
-                None
-            },
-            doppler_hz: if self.flags & MEASFLAG_VALIDITY != 0 && self.doppler_hz != F32_NOTVALID {
-                Some(self.doppler_hz)
-            } else {
-                None
-            },
-            cn0_dbhz: if self.flags & MEASFLAG_VALIDITY != 0 && self.cn0_dbhz != F32_NOTVALID {
-                Some(self.cn0_dbhz)
-            } else {
-                None
-            },
-            raw_cn0_dbhz: if self.flags & MEASFLAG_VALIDITY != 0 {
-                Some(self.raw_cn0_dbhz)
-            } else {
-                None
-            },
-            lock_time_ms: if self.flags & MEASFLAG_VALIDITY != 0 && self.pll_timer_ms != 0 {
-                Some(self.pll_timer_ms)
-            } else {
-                None
-            },
+            pseudorange_m: self.pr_m.filter(|_| valid),
+            carrier_phase_cycles: self.l_cycles.filter(|_| valid),
+            doppler_hz: self.doppler_hz.filter(|_| valid),
+            cn0_dbhz: valid.then_some(self.cn0_dbhz + cn0_adjustment),
+            raw_cn0_dbhz: self.raw_cn0_dbhz.filter(|_| valid),
+            lock_time_ms: (valid && self.pll_timer_ms != 0).then_some(self.pll_timer_ms),
             multipath_mm: self.mp_mm,
             carrier_multipath_1_512c: self.carrier_mp_1_512c,
             smoothing_correction_mm: self.smoothing_corr_mm,
@@ -183,30 +143,78 @@ impl InternalMeasurement {
     }
 }
 
+// A delta refers to the packed observation before companion corrections.
+// Do not keep Doppler, multipath or high-resolution C/N0 in the reference.
+#[derive(Debug, Clone, Copy)]
+struct ReferenceObservation {
+    signal_index: u8,
+    signal_type: SignalType,
+    glonass_fn: Option<i8>,
+    flags: u8,
+    pr_m: Option<f64>,
+    l_cycles: Option<f64>,
+    cn0_dbhz: f32,
+    pll_timer_ms: u32,
+}
+
+impl ReferenceObservation {
+    fn new(meas: &InternalMeasurement, glonass_fn: Option<i8>) -> Self {
+        Self {
+            signal_index: meas.signal_index,
+            signal_type: meas.signal_type,
+            glonass_fn,
+            flags: meas.flags & (MEASFLAG_VALIDITY | MEASFLAG_HALFCYCLEAMBIGUITY),
+            pr_m: meas.pr_m,
+            l_cycles: meas.l_cycles,
+            cn0_dbhz: meas.cn0_dbhz,
+            pll_timer_ms: meas.pll_timer_ms,
+        }
+    }
+
+    fn phase(&self, glonass_fn: Option<i8>) -> Option<f64> {
+        // FDMA carrier cycles cannot be transferred between channels.
+        if self.glonass_fn != glonass_fn && self.signal_type != SignalType::G3 {
+            return None;
+        }
+        self.l_cycles
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ReferenceSatellite {
-    sig_order: Vec<u8>,
-    measurements: HashMap<u8, InternalMeasurement>,
+    // Master first, followed by slaves in ascending signal-mask order.
+    measurements: Vec<ReferenceObservation>,
     slave_sig_mask: u32,
     pr_rate_64mm_s: i16,
+}
+
+impl ReferenceSatellite {
+    // Deltas inherit the reference timer. Only absolute measurements can increase it.
+    fn timer_update(&self, measurement: &InternalMeasurement) -> Option<usize> {
+        self.measurements.iter().position(|v| {
+            v.signal_index == measurement.signal_index
+                && v.signal_type == measurement.signal_type
+                && measurement.pll_timer_ms > v.pll_timer_ms
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct ReferenceConstellation {
     m3satdata_copy: Vec<u8>,
-    satellites: HashMap<u8, ReferenceSatellite>,
+    satellites: Vec<ReferenceSatellite>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct AntennaReferenceEpoch {
-    tow_ms: Option<u32>,
-    constellations: HashMap<Meas3SatSystem, ReferenceConstellation>,
+    key: Option<(u16, u32, u32)>,
+    constellations: [ReferenceConstellation; 7],
 }
 
 #[derive(Debug, Clone, Copy)]
 struct MasterDecodeContext<'a> {
     signal_table: &'a [SignalType; MEAS3_SIG_MAX],
-    glonass_fn: i8,
+    glonass_fn: Option<i8>,
     short_pr_base_m: f64,
     sig_idx_master_short: u8,
     reference_sat: &'a ReferenceSatellite,
@@ -216,17 +224,28 @@ struct MasterDecodeContext<'a> {
 
 #[derive(Debug, Clone, Copy)]
 struct SlaveDecodeContext<'a> {
-    signal_table: &'a [SignalType; MEAS3_SIG_MAX],
+    signal_type: SignalType,
     sig_idx: u8,
-    glonass_fn: i8,
+    glonass_fn: Option<i8>,
     master: &'a InternalMeasurement,
-    master_sig_idx: u8,
-    master_ref: Option<&'a InternalMeasurement>,
-    slave_ref: Option<&'a InternalMeasurement>,
+    wavelength_master: Option<f64>,
+    wavelength_slave: Option<f64>,
+    reference_sat: &'a ReferenceSatellite,
+    position: usize,
+}
+
+#[derive(Debug)]
+struct DecodedMaster {
+    measurement: InternalMeasurement,
+    wavelength: Option<f64>,
+    slave_sig_mask: u32,
+    pr_rate_64mm_s: i16,
+    consumed: usize,
 }
 
 /// A single decoded measurement from a Meas3 epoch.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Meas3Measurement {
     pub signal_index: u8,
     pub signal_type: SignalType,
@@ -262,6 +281,8 @@ impl Meas3Measurement {
     pub fn lock_time_ms(&self) -> Option<u32> {
         self.lock_time_ms
     }
+    /// Whether the measurement record is valid. Individual observables can
+    /// still be absent, for example when the carrier frequency is unknown.
     pub fn is_valid(&self) -> bool {
         (self.flags & MEASFLAG_VALIDITY) != 0
     }
@@ -290,14 +311,17 @@ impl Meas3Measurement {
 
 /// All decoded measurements for one satellite in a Meas3 epoch.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Meas3Satellite {
     pub sat_id: SatelliteId,
+    /// FDMA channel (-7 through 6) when the satellite provides a usable one.
     pub glonass_frequency_number: Option<i8>,
     pub measurements: Vec<Meas3Measurement>,
 }
 
 /// One decoded Meas3 epoch for a single antenna.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Meas3DecodedEpoch {
     tow_ms: u32,
     wnc: u16,
@@ -333,6 +357,7 @@ impl Meas3DecodedEpoch {
 
 /// One same-epoch bundle of Meas3 blocks for a single antenna.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Meas3BlockSet {
     pub ranges: Option<Meas3RangesBlock>,
     pub cn0_hi_res: Option<Meas3Cn0HiResBlock>,
@@ -380,36 +405,228 @@ impl Meas3BlockSet {
         }
     }
 
+    /// Move a companion or ranges block into the set, avoiding payload copies.
+    pub fn insert_owned(&mut self, block: SbfBlock) -> bool {
+        match block {
+            SbfBlock::Meas3Ranges(value) => {
+                self.ranges = Some(value);
+                true
+            }
+            SbfBlock::Meas3Cn0HiRes(value) => {
+                self.cn0_hi_res = Some(value);
+                true
+            }
+            SbfBlock::Meas3Doppler(value) => {
+                self.doppler = Some(value);
+                true
+            }
+            SbfBlock::Meas3Pp(value) => {
+                self.pp = Some(value);
+                true
+            }
+            SbfBlock::Meas3Mp(value) => {
+                self.mp = Some(value);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
 }
 
+/// Groups consecutive Meas3 companions by week, time of week and antenna.
+/// Unrelated blocks are ignored. Push the EndOfMeas marker when present,
+/// then call [`Self::finish`] once more at EOF. The last duplicate wins.
+#[derive(Debug, Default)]
+pub struct Meas3EpochAssembler {
+    time: Option<(u16, u32)>,
+    sets: [Option<Meas3BlockSet>; MAX_ANTENNAS],
+}
+
+impl Meas3EpochAssembler {
+    /// Start an empty epoch.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Consume a block, returning any completed sets in antenna order.
+    /// Companion-only sets are returned too, so missing ranges are observable.
+    pub fn push(&mut self, block: SbfBlock) -> SbfResult<Vec<Meas3BlockSet>> {
+        let (week, tow, antenna) = match &block {
+            SbfBlock::Meas3Ranges(b) => (b.wnc(), b.tow_ms(), b.antenna_id()),
+            SbfBlock::Meas3Cn0HiRes(b) => (b.wnc(), b.tow_ms(), b.antenna_id()),
+            SbfBlock::Meas3Doppler(b) => (b.wnc(), b.tow_ms(), b.antenna_id()),
+            SbfBlock::Meas3Mp(b) => (b.wnc(), b.tow_ms(), b.antenna_id()),
+            SbfBlock::Meas3Pp(b) => (b.wnc(), b.tow_ms(), b.antenna_id()),
+            SbfBlock::EndOfMeas(_) => return Ok(self.finish()),
+            _ => return Ok(Vec::new()),
+        };
+        if antenna as usize >= MAX_ANTENNAS || week == u16::MAX || tow == u32::MAX {
+            return Err(SbfError::ParseError("Meas3 invalid epoch key".into()));
+        }
+        let completed = if self.time.is_some_and(|key| key != (week, tow)) {
+            self.finish()
+        } else {
+            Vec::new()
+        };
+        self.time = Some((week, tow));
+        self.sets[antenna as usize]
+            .get_or_insert_with(Meas3BlockSet::default)
+            .insert_owned(block);
+        Ok(completed)
+    }
+
+    /// Flush the current epoch without discarding decoder reference history.
+    pub fn finish(&mut self) -> Vec<Meas3BlockSet> {
+        self.time = None;
+        self.sets.iter_mut().filter_map(Option::take).collect()
+    }
+}
+
+// One cursor per companion. Offsets span every constellation in wire order.
+#[derive(Default)]
+struct Companions<'a> {
+    cn0: Option<&'a Meas3Cn0HiResBlock>,
+    doppler: Option<&'a Meas3DopplerBlock>,
+    pp: Option<&'a Meas3PpBlock>,
+    mp: Option<&'a Meas3MpBlock>,
+    cn0_idx: usize,
+    doppler_idx: usize,
+    pp1_idx: usize,
+    pp2_idx: usize,
+    mp_idx: usize,
+}
+
+impl Companions<'_> {
+    fn corrections(&mut self, meas: &mut InternalMeasurement) -> SbfResult<f32> {
+        add_pp_info(meas, self.pp, &mut self.pp1_idx, &mut self.pp2_idx)?;
+        add_mp_info(meas, self.mp, &mut self.mp_idx)?;
+        match self.cn0 {
+            Some(cn0) => decode_cn0_hires(cn0.payload(), &mut self.cn0_idx),
+            None => Ok(0.0),
+        }
+    }
+}
+
+// Recycle each satellite's signal buffer independently. The next epoch may
+// change the satellite order or contain fewer satellites.
+#[derive(Default)]
+struct EpochOutput {
+    satellites: Vec<Meas3Satellite>,
+    used: usize,
+}
+
+impl EpochOutput {
+    fn begin(
+        &mut self,
+        sat_id: SatelliteId,
+        glonass_frequency_number: Option<i8>,
+        count: usize,
+    ) -> &mut Vec<Meas3Measurement> {
+        let idx = self.used;
+        self.used += 1;
+        if idx == self.satellites.len() {
+            self.satellites.push(Meas3Satellite {
+                sat_id,
+                glonass_frequency_number,
+                measurements: Vec::with_capacity(count),
+            });
+        } else {
+            let sat = &mut self.satellites[idx];
+            sat.sat_id = sat_id;
+            sat.glonass_frequency_number = glonass_frequency_number;
+            sat.measurements.clear();
+            sat.measurements.reserve(count);
+        }
+        &mut self.satellites[idx].measurements
+    }
+
+    fn finish(mut self) -> Vec<Meas3Satellite> {
+        self.satellites.truncate(self.used);
+        self.satellites
+    }
+}
+
+impl AntennaReferenceEpoch {
+    fn prepare(&mut self, key: (u16, u32, u32)) {
+        self.key = Some(key);
+        for system in &mut self.constellations {
+            system.m3satdata_copy.clear();
+            for satellite in &mut system.satellites {
+                satellite.measurements.clear();
+                satellite.slave_sig_mask = 0;
+                satellite.pr_rate_64mm_s = 0;
+            }
+        }
+    }
+}
+
 /// Stateful Meas3 decoder.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Meas3Decoder {
     references: Vec<AntennaReferenceEpoch>,
+    staged: AntennaReferenceEpoch,
+    timers: Vec<(usize, usize, usize, u32)>,
+    last: Option<Meas3DecodedEpoch>,
+}
+
+impl Default for Meas3Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Meas3Decoder {
     pub fn new() -> Self {
         Self {
             references: vec![AntennaReferenceEpoch::default(); MAX_ANTENNAS],
+            staged: AntennaReferenceEpoch::default(),
+            timers: Vec::new(),
+            last: None,
         }
     }
 
+    /// Forget all previous reference measurements, for example after switching receivers.
+    pub fn reset(&mut self) {
+        self.references.fill_with(AntennaReferenceEpoch::default);
+        self.staged = AntennaReferenceEpoch::default();
+        self.last = None;
+        self.timers.clear();
+    }
+
     pub fn decode_block_set(&mut self, set: &Meas3BlockSet) -> SbfResult<Meas3DecodedEpoch> {
+        self.decode_set(set, Vec::new())
+    }
+
+    /// Borrow an epoch until the next mutable operation on this decoder.
+    /// Use this when processing observations immediately. Signal buffers are
+    /// reused across calls. For independent ownership use [`Self::decode_block_set`].
+    pub fn decode_reusing(&mut self, set: &Meas3BlockSet) -> SbfResult<&Meas3DecodedEpoch> {
+        let slots = self.last.take().map(|e| e.satellites).unwrap_or_default();
+        let epoch = self.decode_set(set, slots)?;
+        Ok(self.last.insert(epoch))
+    }
+
+    fn decode_set(
+        &mut self,
+        set: &Meas3BlockSet,
+        slots: Vec<Meas3Satellite>,
+    ) -> SbfResult<Meas3DecodedEpoch> {
         let ranges = set
             .ranges
             .as_ref()
             .ok_or_else(|| SbfError::ParseError("Meas3 block set is missing Meas3Ranges".into()))?;
-        self.decode(
-            ranges,
-            set.cn0_hi_res.as_ref(),
-            set.doppler.as_ref(),
-            set.pp.as_ref(),
-            set.mp.as_ref(),
-        )
+        let companions = Companions {
+            cn0: set.cn0_hi_res.as_ref(),
+            doppler: set.doppler.as_ref(),
+            pp: set.pp.as_ref(),
+            mp: set.mp.as_ref(),
+            ..Default::default()
+        };
+        self.decode_epoch(ranges, companions, slots)
     }
 
     pub fn decode(
@@ -420,9 +637,33 @@ impl Meas3Decoder {
         pp: Option<&Meas3PpBlock>,
         mp: Option<&Meas3MpBlock>,
     ) -> SbfResult<Meas3DecodedEpoch> {
+        self.decode_epoch(
+            ranges,
+            Companions {
+                cn0: cn0_hi_res,
+                doppler,
+                pp,
+                mp,
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+    }
+
+    fn decode_epoch(
+        &mut self,
+        ranges: &Meas3RangesBlock,
+        mut companions: Companions<'_>,
+        slots: Vec<Meas3Satellite>,
+    ) -> SbfResult<Meas3DecodedEpoch> {
         if ranges.has_scrambled_measurements() {
             return Err(SbfError::ParseError(
                 "Meas3 scrambling is not supported by this crate".into(),
+            ));
+        }
+        if ranges.constellations & !0x7f != 0 {
+            return Err(SbfError::ParseError(
+                "Unrecognized Meas3 constellation mask".into(),
             ));
         }
         if ranges.reserved > 31 {
@@ -439,10 +680,18 @@ impl Meas3Decoder {
         }
 
         for block in [
-            cn0_hi_res.map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3CN0HiRes")),
-            doppler.map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3Doppler")),
-            pp.map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3PP")),
-            mp.map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3MP")),
+            companions
+                .cn0
+                .map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3CN0HiRes")),
+            companions
+                .doppler
+                .map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3Doppler")),
+            companions
+                .pp
+                .map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3PP")),
+            companions
+                .mp
+                .map(|b| (b.tow_ms(), b.wnc(), b.antenna_id(), "Meas3MP")),
         ]
         .into_iter()
         .flatten()
@@ -461,53 +710,66 @@ impl Meas3Decoder {
         let ref_interval_ms = ranges.reference_epoch_interval_ms();
         let is_reference_epoch = ranges.is_reference_epoch();
         let ref_epoch_contains_pr_rate = ranges.reference_epoch_contains_pr_rate();
-        let ant_ref = &mut self.references[antenna_id];
-
-        if is_reference_epoch {
-            *ant_ref = AntennaReferenceEpoch::default();
-            ant_ref.tow_ms = Some(ranges.tow_ms());
+        if ranges.wnc() == u16::MAX || ranges.tow_ms() == u32::MAX || ranges.misc >> 4 > 9 {
+            return Err(SbfError::ParseError(
+                "Meas3 epoch has invalid time or reference interval".into(),
+            ));
+        }
+        let required = (
+            ranges.wnc(),
+            ranges.tow_ms() / ref_interval_ms * ref_interval_ms,
+            ref_interval_ms,
+        );
+        // Publish a new reference only when every constellation and companion
+        // has passed validation. Delay all changes to a delta's PLL timers too.
+        self.timers.clear();
+        let ant_ref = if is_reference_epoch {
+            self.staged.prepare(required);
+            &mut self.staged
         } else {
-            let required_ref_tow = (ranges.tow_ms() / ref_interval_ms) * ref_interval_ms;
-            if ant_ref.tow_ms != Some(required_ref_tow) {
+            let current = &mut self.references[antenna_id];
+            if current.key != Some(required) {
                 return Err(SbfError::ParseError(
                     "Meas3 delta epoch received before its reference epoch".into(),
                 ));
             }
-        }
+            current
+        };
 
         let mut payload = ranges.data.as_slice();
-        let mut cn0_idx = 0usize;
-        let mut doppler_idx = 0usize;
-        let mut pp1_idx = 0usize;
-        let mut pp2_idx = 0usize;
-        let mut mp_idx = 0usize;
-        let mut satellites = Vec::new();
+        let mut output = EpochOutput {
+            satellites: slots,
+            used: 0,
+        };
+        if output.satellites.is_empty() && ranges.constellations != 0 {
+            output.satellites.reserve(32);
+        }
 
         for index in 0..7 {
             if (ranges.constellations & (1 << index)) == 0 {
                 continue;
             }
             let system = Meas3SatSystem::from_index(index).unwrap();
-            let (consumed, mut decoded) = Self::decode_constellation(
+            let consumed = Self::decode_constellation(
                 payload,
                 system,
                 ant_ref,
-                ranges.tow_ms(),
-                ref_interval_ms,
-                ref_epoch_contains_pr_rate,
-                cn0_hi_res,
-                &mut cn0_idx,
-                doppler,
-                &mut doppler_idx,
-                pp,
-                &mut pp1_idx,
-                &mut pp2_idx,
-                mp,
-                &mut mp_idx,
-                is_reference_epoch,
+                ranges,
+                &mut companions,
+                &mut output,
+                &mut self.timers,
             )?;
-            satellites.append(&mut decoded);
             payload = &payload[consumed..];
+        }
+
+        if is_reference_epoch {
+            std::mem::swap(&mut self.references[antenna_id], &mut self.staged);
+        } else {
+            for (system, sat, position, timer) in self.timers.drain(..) {
+                self.references[antenna_id].constellations[system].satellites[sat].measurements
+                    [position]
+                    .pll_timer_ms = timer;
+            }
         }
 
         let total_clock_jump_ms = if ranges.cum_clk_jumps >= 128 {
@@ -525,37 +787,29 @@ impl Meas3Decoder {
             reference_epoch_interval_ms: ref_interval_ms,
             is_reference_epoch,
             reference_epoch_contains_pr_rate: ref_epoch_contains_pr_rate,
-            satellites,
+            satellites: output.finish(),
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn decode_constellation(
         buf: &[u8],
         system: Meas3SatSystem,
         antenna_ref: &mut AntennaReferenceEpoch,
-        tow_ms: u32,
-        ref_interval_ms: u32,
-        ref_epoch_contains_pr_rate: bool,
-        cn0_hi_res: Option<&Meas3Cn0HiResBlock>,
-        cn0_idx: &mut usize,
-        doppler: Option<&Meas3DopplerBlock>,
-        doppler_idx: &mut usize,
-        pp: Option<&Meas3PpBlock>,
-        pp1_idx: &mut usize,
-        pp2_idx: &mut usize,
-        mp: Option<&Meas3MpBlock>,
-        mp_idx: &mut usize,
-        is_reference_epoch: bool,
-    ) -> SbfResult<(usize, Vec<Meas3Satellite>)> {
+        ranges: &Meas3RangesBlock,
+        companions: &mut Companions<'_>,
+        output: &mut EpochOutput,
+        timers: &mut Vec<(usize, usize, usize, u32)>,
+    ) -> SbfResult<usize> {
         if buf.is_empty() {
             return Err(SbfError::ParseError(
                 "Meas3 constellation data is empty".into(),
             ));
         }
 
+        let is_reference_epoch = ranges.is_reference_epoch();
+        let time_since_ref_epoch_ms = ranges.tow_ms() % ranges.reference_epoch_interval_ms();
         let start = buf;
-        let ref_const = antenna_ref.constellations.entry(system).or_default();
+        let ref_const = &mut antenna_ref.constellations[system as usize];
         let sat_data_buf = if buf[0] == 0 {
             if ref_const.m3satdata_copy.is_empty() {
                 return Err(SbfError::ParseError(
@@ -569,7 +823,6 @@ impl Meas3Decoder {
 
         let mut n = 0usize;
         let mut sat_mask = 0u64;
-        let mut nsats = 0usize;
         let mut glo_fn_list = [0u8; 32];
 
         let bf1 = sat_data_buf[0];
@@ -587,9 +840,9 @@ impl Meas3Decoder {
         for ii in 0..nb {
             let byte = sat_data_buf[n + ii];
             sat_mask |= (byte as u64) << (ii * 8);
-            nsats += bit_count(byte) as usize;
         }
         n += nb;
+        let nsats = sat_mask.count_ones() as usize;
 
         if system == Meas3SatSystem::Glo {
             let len = nsats.div_ceil(2);
@@ -635,215 +888,135 @@ impl Meas3Decoder {
         };
 
         if is_reference_epoch {
-            ref_const.m3satdata_copy = start[..n].to_vec();
+            ref_const.m3satdata_copy.extend_from_slice(&start[..n]);
         }
 
         let signal_table = prepare_signal_table(system, sig_excluded);
-        let mut satellites = Vec::new();
-        let mut sat_count = 0usize;
+        if is_reference_epoch {
+            let slots = MEAS3_SAT_MAX - sat_mask.leading_zeros() as usize;
+            ref_const
+                .satellites
+                .resize_with(slots, ReferenceSatellite::default);
+        }
 
-        for sat_idx in 0..MEAS3_SAT_MAX {
-            if sat_count >= nsats {
-                break;
-            }
-            if (sat_mask & (1u64 << sat_idx)) == 0 {
-                continue;
-            }
-
+        // Each set bit has one packed record, in ascending satellite order.
+        for sat_count in 0..nsats {
+            let sat_idx = sat_mask.trailing_zeros() as usize;
+            sat_mask &= sat_mask - 1;
             let glonass_fn = if system == Meas3SatSystem::Glo {
                 let nibble = (glo_fn_list[sat_count / 2] >> (4 * (sat_count % 2))) & 0x0f;
-                nibble as i8 - 8
+                glonass_channel(nibble)
             } else {
-                0
+                None
             };
-            let short_pr_base =
-                if system == Meas3SatSystem::Bds && (bds_long_range & (1 << sat_count)) != 0 {
-                    34e6
-                } else {
-                    PR_BASE_M[system as usize]
-                };
+            let short_pr_base = if system == Meas3SatSystem::Bds
+                && sat_count < 16
+                && (bds_long_range & (1 << sat_count)) != 0
+            {
+                34e6
+            } else {
+                PR_BASE_M[system as usize]
+            };
 
-            let reference_sat = ref_const.satellites.entry(sat_idx as u8).or_default();
-            let time_since_ref_epoch_ms = tow_ms % ref_interval_ms;
-            let (mut master, master_sig_idx, mut slave_sig_mask, pr_rate_64mm_s, master_size) =
-                decode_master(
-                    buf,
-                    MasterDecodeContext {
-                        signal_table: &signal_table,
-                        glonass_fn,
-                        short_pr_base_m: short_pr_base,
-                        sig_idx_master_short,
-                        reference_sat,
-                        time_since_ref_epoch_ms,
-                        pr_rate_available: ref_epoch_contains_pr_rate,
-                    },
-                )?;
+            let mut empty = ReferenceSatellite::default();
+            let reference_sat = ref_const.satellites.get_mut(sat_idx).unwrap_or(&mut empty);
+            let master_is_delta = buf.first().is_some_and(|first| first & 3 == 2);
+            let DecodedMaster {
+                measurement: mut master,
+                wavelength: master_wavelength,
+                mut slave_sig_mask,
+                pr_rate_64mm_s,
+                consumed: master_size,
+            } = decode_master(
+                buf,
+                MasterDecodeContext {
+                    signal_table: &signal_table,
+                    glonass_fn,
+                    short_pr_base_m: short_pr_base,
+                    sig_idx_master_short,
+                    reference_sat,
+                    time_since_ref_epoch_ms,
+                    pr_rate_available: ranges.reference_epoch_contains_pr_rate(),
+                },
+            )?;
             buf = &buf[master_size..];
 
+            if slave_sig_mask >> MEAS3_SIG_MAX != 0 {
+                return Err(SbfError::ParseError(
+                    "Meas3 signal mask out of range".into(),
+                ));
+            }
+            let count = 1 + slave_sig_mask.count_ones() as usize;
             if is_reference_epoch {
-                reference_sat.sig_order.clear();
-                reference_sat.sig_order.push(master_sig_idx);
                 reference_sat.slave_sig_mask = slave_sig_mask;
                 reference_sat.pr_rate_64mm_s = pr_rate_64mm_s;
+                reference_sat.measurements.reserve(count);
                 reference_sat
                     .measurements
-                    .insert(master_sig_idx, master.clone());
-            }
-            if let Some(existing) = reference_sat.measurements.get_mut(&master_sig_idx) {
-                if master.pll_timer_ms > existing.pll_timer_ms {
-                    existing.pll_timer_ms = master.pll_timer_ms;
+                    .push(ReferenceObservation::new(&master, glonass_fn));
+            } else if !master_is_delta {
+                if let Some(position) = reference_sat.timer_update(&master) {
+                    timers.push((system as usize, sat_idx, position, master.pll_timer_ms));
                 }
             }
 
-            let master_wavelength = wavelength_for_signal(master.signal_type, glonass_fn);
             add_master_doppler(
                 &mut master,
-                doppler,
+                companions.doppler,
                 master_wavelength,
                 reference_sat.pr_rate_64mm_s,
-                doppler_idx,
-            );
-            add_pp_info(&mut master, pp, pp1_idx, pp2_idx);
-            add_mp_info(&mut master, mp, mp_idx);
-
-            let mut master_hi_res_adjust = 0.0f32;
-            if let Some(cn0) = cn0_hi_res {
-                master_hi_res_adjust = decode_cn0_hires(&cn0.data, cn0_idx)?;
-            }
-
-            let sat_id = SatelliteId::from_svid(system.base_svid() + sat_idx as u8)
-                .ok_or_else(|| SbfError::ParseError("Meas3 produced an invalid SVID".into()))?;
-
-            let mut current_measurements = Vec::new();
-            let mut slave_count = 0usize;
-            for sig_idx in 1..MEAS3_SIG_MAX {
-                if slave_sig_mask == 0 {
-                    break;
-                }
-                if (slave_sig_mask & (1 << sig_idx)) == 0 {
-                    continue;
-                }
-
-                let slave_uses_reference = buf
-                    .first()
-                    .is_some_and(|first| (first & 1) == 0 && (first & 3) != 0);
-                let (master_ref, slave_ref) = if slave_uses_reference {
-                    let master_ref_idx = *reference_sat.sig_order.first().ok_or_else(|| {
-                        SbfError::ParseError(
-                            "Meas3 reference epoch is missing the master signal".into(),
-                        )
-                    })?;
-                    let master_ref = reference_sat
-                        .measurements
-                        .get(&master_ref_idx)
-                        .ok_or_else(|| {
-                            SbfError::ParseError(
-                                "Meas3 reference master measurement is missing".into(),
-                            )
-                        })?
-                        .clone();
-                    let slave_ref_idx =
-                        *reference_sat
-                            .sig_order
-                            .get(slave_count + 1)
-                            .ok_or_else(|| {
-                                SbfError::ParseError(
-                                    "Meas3 reference slave measurement is missing".into(),
-                                )
-                            })?;
-                    let slave_ref = reference_sat
-                        .measurements
-                        .get(&slave_ref_idx)
-                        .ok_or_else(|| {
-                            SbfError::ParseError(
-                                "Meas3 reference slave measurement is missing".into(),
-                            )
-                        })?
-                        .clone();
-                    (Some(master_ref), Some(slave_ref))
-                } else {
-                    (None, None)
-                };
-
+                &mut companions.doppler_idx,
+            )?;
+            let master_hi_res_adjust = companions.corrections(&mut master)?;
+            let sat_id = system.satellite(sat_idx as u8)?;
+            let current_measurements = output.begin(sat_id, glonass_fn, count);
+            current_measurements.push(master.into_public(master_hi_res_adjust));
+            for position in 1..count {
+                let sig_idx = slave_sig_mask.trailing_zeros() as u8;
+                slave_sig_mask &= slave_sig_mask - 1;
+                let signal_type = signal_table[sig_idx as usize];
+                let slave_wavelength = wavelength_for_signal(signal_type, glonass_fn);
+                let slave_is_delta = buf.first().is_some_and(|first| first & 3 == 2);
                 let (mut slave, consumed) = decode_slave(
                     buf,
                     SlaveDecodeContext {
-                        signal_table: &signal_table,
-                        sig_idx: sig_idx as u8,
+                        signal_type,
+                        sig_idx,
                         glonass_fn,
                         master: &master,
-                        master_sig_idx,
-                        master_ref: master_ref.as_ref(),
-                        slave_ref: slave_ref.as_ref(),
+                        wavelength_master: master_wavelength,
+                        wavelength_slave: slave_wavelength,
+                        reference_sat,
+                        position,
                     },
                 )?;
                 buf = &buf[consumed..];
 
-                let slave_wavelength = wavelength_for_signal(slave.signal_type, glonass_fn);
                 add_slave_doppler(
                     &mut slave,
                     &master,
-                    doppler,
+                    companions.doppler,
                     master_wavelength,
                     slave_wavelength,
-                    doppler_idx,
-                );
-                add_pp_info(&mut slave, pp, pp1_idx, pp2_idx);
-                add_mp_info(&mut slave, mp, mp_idx);
+                    &mut companions.doppler_idx,
+                )?;
+                let adjustment = companions.corrections(&mut slave)?;
 
                 if is_reference_epoch {
-                    if reference_sat.sig_order.len() <= slave_count + 1 {
-                        reference_sat.sig_order.push(sig_idx as u8);
-                    }
                     reference_sat
                         .measurements
-                        .insert(sig_idx as u8, slave.clone());
-                }
-                if let Some(existing) = reference_sat.measurements.get_mut(&(sig_idx as u8)) {
-                    if slave.pll_timer_ms > existing.pll_timer_ms {
-                        existing.pll_timer_ms = slave.pll_timer_ms;
+                        .push(ReferenceObservation::new(&slave, glonass_fn));
+                } else if !slave_is_delta {
+                    if let Some(index) = reference_sat.timer_update(&slave) {
+                        timers.push((system as usize, sat_idx, index, slave.pll_timer_ms));
                     }
                 }
-
-                if let Some(hi_res) = cn0_hi_res {
-                    slave.cn0_dbhz += decode_cn0_hires(hi_res.data.as_slice(), cn0_idx)?;
-                }
-
-                current_measurements.push(slave.into_public());
-                slave_count += 1;
-                slave_sig_mask ^= 1 << sig_idx;
+                current_measurements.push(slave.into_public(adjustment));
             }
-
-            master.cn0_dbhz += master_hi_res_adjust;
-            current_measurements.insert(0, master.into_public());
-
-            satellites.push(Meas3Satellite {
-                sat_id,
-                glonass_frequency_number: if system == Meas3SatSystem::Glo {
-                    Some(glonass_fn)
-                } else {
-                    None
-                },
-                measurements: current_measurements,
-            });
-
-            sat_count += 1;
         }
 
         let consumed = start.len() - buf.len();
-        Ok((consumed, satellites))
-    }
-}
-
-fn bit_count(value: u8) -> u32 {
-    value.count_ones()
-}
-
-fn lsb_pos(value: u32) -> u8 {
-    if value == 0 {
-        32
-    } else {
-        value.trailing_zeros() as u8
+        Ok(consumed)
     }
 }
 
@@ -859,14 +1032,15 @@ fn decode_cn0_hires(data: &[u8], idx: &mut usize) -> SbfResult<f32> {
 fn prepare_signal_table(system: Meas3SatSystem, sig_excluded: u8) -> [SignalType; MEAS3_SIG_MAX] {
     let defaults = default_signal_table(system);
     let mut result = [SignalType::Other(u8::MAX); MEAS3_SIG_MAX];
-    let mut positions = Vec::with_capacity(MEAS3_SIG_MAX);
-    for i in 0..MEAS3_SIG_MAX {
-        if i >= 8 || (sig_excluded & (1 << i)) == 0 {
-            positions.push(i);
-        }
+    if sig_excluded == 0 {
+        return defaults;
     }
-    for (dst, src) in positions.into_iter().enumerate().take(MEAS3_SIG_MAX) {
-        result[dst] = defaults[src];
+    let mut dst = 0;
+    for (i, ty) in defaults.into_iter().enumerate() {
+        if i >= 8 || (sig_excluded & (1 << i)) == 0 {
+            result[dst] = ty;
+            dst += 1;
+        }
     }
     result
 }
@@ -1003,51 +1177,22 @@ fn default_signal_table(system: Meas3SatSystem) -> [SignalType; MEAS3_SIG_MAX] {
     }
 }
 
-fn wavelength_for_signal(signal_type: SignalType, glonass_fn: i8) -> f64 {
-    match signal_type {
-        SignalType::L1CA
-        | SignalType::L1PY
-        | SignalType::L1C
-        | SignalType::E1
-        | SignalType::SBASL1
-        | SignalType::QZSSL1CA
-        | SignalType::QZSSL1CB
-        | SignalType::QZSSL1C
-        | SignalType::QZSSL1S
-        | SignalType::B1C
-        | SignalType::NavICL1 => L1_WAVELENGTH,
-        SignalType::L2P | SignalType::L2C | SignalType::QZSSL2C => L2_WAVELENGTH,
-        SignalType::E5AltBOC => E5_WAVELENGTH,
-        SignalType::E5a | SignalType::Other(16) => E5A_WAVELENGTH,
-        SignalType::E5b | SignalType::B2I | SignalType::B2b => E5B_WAVELENGTH,
-        SignalType::E6 | SignalType::QZSSL6 => E6_WAVELENGTH,
-        SignalType::L5
-        | SignalType::SBASL5
-        | SignalType::QZSSL5
-        | SignalType::QZSSL5S
-        | SignalType::NavICL5
-        | SignalType::B2a => L5_WAVELENGTH,
-        SignalType::B1I => E2_WAVELENGTH,
-        SignalType::B3I => B3_WAVELENGTH,
-        SignalType::G1CA | SignalType::G1P => {
-            if (-7..=6).contains(&glonass_fn) {
-                C84 / (L1_GLO_FREQ + glonass_fn as f64 * 562_500.0)
-            } else {
-                F64_NOTVALID
-            }
-        }
-        SignalType::G2CA | SignalType::G2P => {
-            if (-7..=6).contains(&glonass_fn) {
-                C84 / (L2_GLO_FREQ + glonass_fn as f64 * 437_500.0)
-            } else {
-                F64_NOTVALID
-            }
-        }
-        SignalType::G3 => L3_WAVELENGTH,
-        SignalType::Other(36) => S1_WAVELENGTH,
-        SignalType::LBand => L1_WAVELENGTH,
-        SignalType::L2PY | SignalType::Other(_) => F64_NOTVALID,
+#[inline]
+fn wavelength_for_signal(signal_type: SignalType, glonass_fn: Option<i8>) -> Option<f64> {
+    // RxTools assigns two additional carriers in the packed Meas3 table.
+    let frequency_hz = match signal_type {
+        SignalType::Other(16) => 1_176.45e6,  // SIG_RES16
+        SignalType::Other(36) => 2_492.028e6, // SIG_IRNS1
+        _ => carrier_frequency_hz(signal_type, glonass_fn)?,
+    };
+    Some(SPEED_OF_LIGHT_M_S / frequency_hz)
+}
+
+fn absolute_phase(pr_m: Option<f64>, wavelength: Option<f64>, cmc: u32, bias: f64) -> Option<f64> {
+    if cmc == 0 {
+        return None;
     }
+    Some(pr_m? / wavelength? - bias + cmc as f64 * 0.001)
 }
 
 fn is_gps_p_code(signal_type: SignalType) -> bool {
@@ -1082,10 +1227,7 @@ fn read_u8(bytes: &[u8], offset: usize) -> SbfResult<u8> {
         .ok_or_else(|| SbfError::ParseError("Meas3 payload is truncated".into()))
 }
 
-fn decode_master(
-    buf: &[u8],
-    ctx: MasterDecodeContext<'_>,
-) -> SbfResult<(InternalMeasurement, u8, u32, i16, usize)> {
+fn decode_master(buf: &[u8], ctx: MasterDecodeContext<'_>) -> SbfResult<DecodedMaster> {
     let MasterDecodeContext {
         signal_table,
         glonass_fn,
@@ -1124,12 +1266,9 @@ fn decode_master(
         meas.signal_index = master_sig_idx;
         meas.signal_type = signal_type;
         meas.flags = MEASFLAG_VALIDITY;
-        meas.pr_m = short_pr_base_m + (pr_lsb as f64 + 4_294_967_296.0 * pr_msb as f64) * 0.001;
-        meas.l_cycles = if cmc == 0 {
-            F64_NOTVALID
-        } else {
-            meas.pr_m / wavelength - 131.072 + cmc as f64 * 0.001
-        };
+        meas.pr_m =
+            Some(short_pr_base_m + (pr_lsb as f64 + 4_294_967_296.0 * pr_msb as f64) * 0.001);
+        meas.l_cycles = absolute_phase(meas.pr_m, wavelength, cmc, 131.072);
         meas.cn0_dbhz = cn0 as f32 + 24.0;
         meas.pll_timer_ms = LOCK_INDICATOR_TO_MS[lti];
         if lti == 0 {
@@ -1142,13 +1281,13 @@ fn decode_master(
             0
         };
         let slave_sig_mask = sig_list << (master_sig_idx + 1);
-        Ok((
-            meas,
-            master_sig_idx,
+        Ok(DecodedMaster {
+            measurement: meas,
+            wavelength,
             slave_sig_mask,
             pr_rate_64mm_s,
-            if pr_rate_available { 10 } else { 8 },
-        ))
+            consumed: if pr_rate_available { 10 } else { 8 },
+        })
     } else if (buf[0] & 3) == 0 {
         if buf.len() < 10 {
             return Err(SbfError::ParseError(
@@ -1184,19 +1323,15 @@ fn decode_master(
                 "Meas3 master-long has an empty signal mask".into(),
             ));
         }
-        let master_sig_idx = lsb_pos(sig_mask);
+        let master_sig_idx = sig_mask.trailing_zeros() as u8;
         let signal_type = signal_table[master_sig_idx as usize];
         let wavelength = wavelength_for_signal(signal_type, glonass_fn);
 
         meas.signal_index = master_sig_idx;
         meas.signal_type = signal_type;
         meas.flags = MEASFLAG_VALIDITY;
-        meas.pr_m = (pr_lsb as f64 + 4_294_967_296.0 * pr_msb as f64) * 0.001;
-        meas.l_cycles = if cmc == 0 {
-            F64_NOTVALID
-        } else {
-            meas.pr_m / wavelength - 2_097.152 + cmc as f64 * 0.001
-        };
+        meas.pr_m = Some((pr_lsb as f64 + 4_294_967_296.0 * pr_msb as f64) * 0.001);
+        meas.l_cycles = absolute_phase(meas.pr_m, wavelength, cmc, 2_097.152);
         meas.cn0_dbhz = if is_gps_p_code(signal_type) {
             cn0 as f32
         } else {
@@ -1213,94 +1348,64 @@ fn decode_master(
             0
         };
         let slave_sig_mask = sig_mask ^ (1 << master_sig_idx);
-        Ok((
-            meas,
-            master_sig_idx,
+        Ok(DecodedMaster {
+            measurement: meas,
+            wavelength,
             slave_sig_mask,
             pr_rate_64mm_s,
             consumed,
-        ))
-    } else if (buf[0] & 0x0c) == 0x0c {
-        if buf.len() < 5 {
-            return Err(SbfError::ParseError(
-                "Meas3 master delta-long is truncated".into(),
-            ));
-        }
-        let bf1 = read_u8(buf, 0)?;
-        let bf2 = read_u32(buf, 1)?;
-        let pr = (((bf1 >> 4) as u32) << 13) | (bf2 & 0x1fff);
-        let cn0 = (bf2 >> 13) & 0x07;
-        let cmc = bf2 >> 16;
-        let master_sig_idx = *reference_sat.sig_order.first().ok_or_else(|| {
-            SbfError::ParseError("Meas3 master delta-long is missing reference data".into())
-        })?;
-        let master_ref = reference_sat
-            .measurements
-            .get(&master_sig_idx)
-            .ok_or_else(|| {
-                SbfError::ParseError("Meas3 master delta-long is missing reference data".into())
-            })?;
-        let signal_type = signal_table[master_sig_idx as usize];
-        let wavelength = wavelength_for_signal(signal_type, glonass_fn);
-
-        meas.signal_index = master_sig_idx;
-        meas.signal_type = signal_type;
-        meas.flags = master_ref.flags & (MEASFLAG_VALIDITY | MEASFLAG_HALFCYCLEAMBIGUITY);
-        meas.pll_timer_ms = master_ref.pll_timer_ms;
-        meas.pr_m = master_ref.pr_m
-            + ((reference_sat.pr_rate_64mm_s as i64 * 64 * time_since_ref_epoch_ms as i64 / 1000)
-                as f64)
-                * 0.001
-            + pr as f64 * 0.001
-            - 65.536;
-        meas.l_cycles = if cmc == 0 {
-            F64_NOTVALID
-        } else {
-            (meas.pr_m - master_ref.pr_m) / wavelength + master_ref.l_cycles - 32.768
-                + cmc as f64 * 0.001
-        };
-        meas.cn0_dbhz = master_ref.cn0_dbhz - 4.0 + cn0 as f32;
-        Ok((meas, master_sig_idx, reference_sat.slave_sig_mask, 0, 5))
+        })
     } else {
-        if buf.len() < 4 {
+        let (pr, cmc, cn0_delta, pr_bias, phase_bias, size) = if (buf[0] & 0x0c) == 0x0c {
+            let bf2 = read_u32(buf, 1)?;
+            let pr = ((buf[0] as u32 >> 4) << 13) | (bf2 & 0x1fff);
+            let cn0 = (bf2 >> 13) & 0x07;
+            (pr, bf2 >> 16, cn0 as f32 - 4.0, 65.536, 32.768, 5)
+        } else {
+            let bf1 = read_u32(buf, 0)?;
+            let pr = (bf1 >> 4) & 0x3fff;
+            let cn0 = (bf1 >> 2) & 0x03;
+            (pr, bf1 >> 18, cn0 as f32 - 1.0, 8.192, 8.192, 4)
+        };
+        let master_ref = reference_sat.measurements.first().ok_or_else(|| {
+            SbfError::ParseError("Meas3 master delta is missing reference data".into())
+        })?;
+        let master_sig_idx = master_ref.signal_index;
+        let signal_type = signal_table[master_sig_idx as usize];
+        if signal_type != master_ref.signal_type {
             return Err(SbfError::ParseError(
-                "Meas3 master delta-short is truncated".into(),
+                "Meas3 master delta signal differs from reference".into(),
             ));
         }
-        let bf1 = read_u32(buf, 0)?;
-        let pr = (bf1 >> 4) & 0x3fff;
-        let cmc = (bf1 >> 18) & 0x3fff;
-        let cn0 = (bf1 >> 2) & 0x03;
-        let master_sig_idx = *reference_sat.sig_order.first().ok_or_else(|| {
-            SbfError::ParseError("Meas3 master delta-short is missing reference data".into())
-        })?;
-        let master_ref = reference_sat
-            .measurements
-            .get(&master_sig_idx)
-            .ok_or_else(|| {
-                SbfError::ParseError("Meas3 master delta-short is missing reference data".into())
-            })?;
-        let signal_type = signal_table[master_sig_idx as usize];
         let wavelength = wavelength_for_signal(signal_type, glonass_fn);
-
+        let prediction_mm =
+            reference_sat.pr_rate_64mm_s as i64 * 64 * time_since_ref_epoch_ms as i64 / 1000;
         meas.signal_index = master_sig_idx;
         meas.signal_type = signal_type;
-        meas.flags = master_ref.flags & (MEASFLAG_VALIDITY | MEASFLAG_HALFCYCLEAMBIGUITY);
+        meas.flags = master_ref.flags;
         meas.pll_timer_ms = master_ref.pll_timer_ms;
-        meas.pr_m = master_ref.pr_m
-            + ((reference_sat.pr_rate_64mm_s as i64 * 64 * time_since_ref_epoch_ms as i64 / 1000)
-                as f64)
-                * 0.001
-            + pr as f64 * 0.001
-            - 8.192;
-        meas.l_cycles = if cmc == 0 {
-            F64_NOTVALID
-        } else {
-            (meas.pr_m - master_ref.pr_m) / wavelength + master_ref.l_cycles - 8.192
-                + cmc as f64 * 0.001
-        };
-        meas.cn0_dbhz = master_ref.cn0_dbhz - 1.0 + cn0 as f32;
-        Ok((meas, master_sig_idx, reference_sat.slave_sig_mask, 0, 4))
+        if let Some(reference_m) = master_ref.pr_m {
+            let range_m = reference_m + prediction_mm as f64 * 0.001 + pr as f64 * 0.001 - pr_bias;
+            meas.pr_m = Some(range_m);
+            if cmc != 0 {
+                meas.l_cycles =
+                    master_ref
+                        .phase(glonass_fn)
+                        .zip(wavelength)
+                        .map(|(phase, lambda)| {
+                            (range_m - reference_m) / lambda + phase - phase_bias
+                                + cmc as f64 * 0.001
+                        });
+            }
+        }
+        meas.cn0_dbhz = master_ref.cn0_dbhz + cn0_delta;
+        Ok(DecodedMaster {
+            measurement: meas,
+            wavelength,
+            slave_sig_mask: reference_sat.slave_sig_mask,
+            pr_rate_64mm_s: 0,
+            consumed: size,
+        })
     }
 }
 
@@ -1309,13 +1414,14 @@ fn decode_slave(
     ctx: SlaveDecodeContext<'_>,
 ) -> SbfResult<(InternalMeasurement, usize)> {
     let SlaveDecodeContext {
-        signal_table,
+        signal_type,
         sig_idx,
         glonass_fn,
         master,
-        master_sig_idx,
-        master_ref,
-        slave_ref,
+        wavelength_master,
+        wavelength_slave,
+        reference_sat,
+        position,
     } = ctx;
 
     if buf.is_empty() {
@@ -1324,15 +1430,12 @@ fn decode_slave(
         ));
     }
 
-    let mut meas = InternalMeasurement::default();
-    let wavelength_master =
-        wavelength_for_signal(signal_table[master_sig_idx as usize], glonass_fn);
-    let signal_type = signal_table[sig_idx as usize];
-    let wavelength_slave = wavelength_for_signal(signal_type, glonass_fn);
-
-    meas.flags = MEASFLAG_VALIDITY;
-    meas.signal_index = sig_idx;
-    meas.signal_type = signal_type;
+    let mut meas = InternalMeasurement {
+        flags: MEASFLAG_VALIDITY,
+        signal_index: sig_idx,
+        signal_type,
+        ..Default::default()
+    };
 
     if (buf[0] & 1) == 1 {
         if buf.len() < 5 {
@@ -1347,21 +1450,25 @@ fn decode_slave(
         let lti = (bf2 & 0x07) as usize;
         let cn0 = (bf2 >> 3) as u32;
 
-        if wavelength_master < wavelength_slave {
-            meas.pr_m = master.pr_m + pr_rel as f64 * 0.001 - 10.0;
-        } else {
-            meas.pr_m = master.pr_m - pr_rel as f64 * 0.001 + 10.0;
+        // The ordering of the two wavelengths supplies the sign of the code offset.
+        if let (Some(master_m), Some(master_lambda), Some(slave_lambda)) =
+            (master.pr_m, wavelength_master, wavelength_slave)
+        {
+            let range_m = if master_lambda < slave_lambda {
+                master_m + pr_rel as f64 * 0.001 - 10.0
+            } else {
+                master_m - pr_rel as f64 * 0.001 + 10.0
+            };
+            meas.pr_m = Some(range_m);
+            if cmc_res != 0 {
+                meas.l_cycles = master.l_cycles.map(|phase| {
+                    range_m / slave_lambda
+                        + (phase - master_m / master_lambda) * slave_lambda / master_lambda
+                        - 32.768
+                        + cmc_res as f64 * 0.001
+                });
+            }
         }
-
-        meas.l_cycles = if cmc_res == 0 {
-            F64_NOTVALID
-        } else {
-            meas.pr_m / wavelength_slave
-                + (master.l_cycles - master.pr_m / wavelength_master) * wavelength_slave
-                    / wavelength_master
-                - 32.768
-                + cmc_res as f64 * 0.001
-        };
 
         meas.cn0_dbhz = if is_gps_p_code(signal_type) {
             master.cn0_dbhz - 3.0 - cn0 as f32
@@ -1385,13 +1492,10 @@ fn decode_slave(
         let pr_msb_rel = (bf1 >> 28) & 0x07;
         let cn0 = (bf3 & 0x3f) as u32;
 
-        meas.pr_m =
-            master.pr_m + (pr_msb_rel * 65_536 + pr_lsb_rel as u32) as f64 * 0.001 - 262.144;
-        meas.l_cycles = if cmc == 0 {
-            F64_NOTVALID
-        } else {
-            meas.pr_m / wavelength_slave - 2_097.152 + cmc as f64 * 0.001
-        };
+        meas.pr_m = master.pr_m.map(|range| {
+            range + (pr_msb_rel * 65_536 + pr_lsb_rel as u32) as f64 * 0.001 - 262.144
+        });
+        meas.l_cycles = absolute_phase(meas.pr_m, wavelength_slave, cmc, 2_097.152);
         meas.cn0_dbhz = if is_gps_p_code(signal_type) {
             cn0 as f32
         } else {
@@ -1408,10 +1512,10 @@ fn decode_slave(
                 "Meas3 slave delta is truncated".into(),
             ));
         }
-        let master_ref = master_ref.ok_or_else(|| {
+        let master_ref = reference_sat.measurements.first().ok_or_else(|| {
             SbfError::ParseError("Meas3 slave delta is missing reference data".into())
         })?;
-        let slave_ref = slave_ref.ok_or_else(|| {
+        let slave_ref = reference_sat.measurements.get(position).ok_or_else(|| {
             SbfError::ParseError("Meas3 slave delta is missing reference data".into())
         })?;
         let bf1 = read_u16(buf, 0)?;
@@ -1419,14 +1523,34 @@ fn decode_slave(
         let d_pr = ((bf1 >> 2) & 0x0fff) as u32;
         let cn0 = (bf1 >> 14) as u32;
 
-        meas.flags = slave_ref.flags & (MEASFLAG_VALIDITY | MEASFLAG_HALFCYCLEAMBIGUITY);
-        meas.l_cycles = slave_ref.l_cycles
-            + (master.l_cycles - master_ref.l_cycles) * wavelength_master / wavelength_slave
-            - 0.128
-            + d_carrier as f64 * 0.001;
-        meas.pr_m = slave_ref.pr_m + (meas.l_cycles - slave_ref.l_cycles) * wavelength_slave
-            - 2.048
-            + d_pr as f64 * 0.001;
+        meas.flags = slave_ref.flags;
+        if master_ref.signal_type != master.signal_type || slave_ref.signal_type != signal_type {
+            return Err(SbfError::ParseError(
+                "Meas3 slave delta signal differs from reference".into(),
+            ));
+        }
+        // In this encoding even the code delta depends on both phase histories.
+        if let (
+            Some(phase),
+            Some(master_start),
+            Some(slave_start),
+            Some(master_lambda),
+            Some(slave_lambda),
+        ) = (
+            master.l_cycles,
+            master_ref.phase(glonass_fn),
+            slave_ref.phase(glonass_fn),
+            wavelength_master,
+            wavelength_slave,
+        ) {
+            let cycles = slave_start + (phase - master_start) * master_lambda / slave_lambda
+                - 0.128
+                + d_carrier as f64 * 0.001;
+            meas.l_cycles = Some(cycles);
+            meas.pr_m = slave_ref.pr_m.map(|range| {
+                range + (cycles - slave_start) * slave_lambda - 2.048 + d_pr as f64 * 0.001
+            });
+        }
         meas.cn0_dbhz = slave_ref.cn0_dbhz - 2.0 + cn0 as f32;
         meas.pll_timer_ms = slave_ref.pll_timer_ms;
         Ok((meas, 3))
@@ -1441,25 +1565,26 @@ fn get_pr_rate_mm_s(
         return Ok(None);
     };
 
-    let value = read_u32(doppler.data.as_slice(), *idx)?;
-    let (abs_prr_mm_s, consumed, magnitude_bits) = if (value & 2) == 0 {
-        (((value & 0xff) >> 2) as i32, 1usize, 6u8)
-    } else if (value & 6) == 2 {
-        (((value & 0xffff) >> 3) as i32, 2usize, 13u8)
-    } else if (value & 0x0e) == 6 {
-        (((value & 0x00ff_ffff) >> 4) as i32, 3usize, 20u8)
+    let bytes = doppler
+        .payload()
+        .get(*idx..)
+        .ok_or_else(companion_truncated)?;
+    let first = *bytes.first().ok_or_else(companion_truncated)?;
+    let (width, shift) = if first & 2 == 0 {
+        (1, 2)
+    } else if first & 6 == 2 {
+        (2, 3)
+    } else if first & 14 == 6 {
+        (3, 4)
     } else {
-        ((value >> 4) as i32, 4usize, 28u8)
+        (4, 4)
     };
-    *idx += consumed;
-
+    let mut encoded = [0; 4];
+    encoded[..width].copy_from_slice(bytes.get(..width).ok_or_else(companion_truncated)?);
+    let value = u32::from_le_bytes(encoded);
+    let abs_prr_mm_s = (value >> shift) as i32;
+    *idx += width;
     let negative = (value & 1) != 0;
-    // Meas3Doppler uses a width-dependent negative all-ones magnitude as the DNU marker.
-    let invalid_abs = (1i32 << magnitude_bits) - 1;
-    if negative && abs_prr_mm_s == invalid_abs {
-        return Ok(None);
-    }
-
     Ok(Some(if negative {
         -abs_prr_mm_s
     } else {
@@ -1470,33 +1595,60 @@ fn get_pr_rate_mm_s(
 fn add_master_doppler(
     meas: &mut InternalMeasurement,
     doppler: Option<&Meas3DopplerBlock>,
-    wavelength_m: f64,
+    wavelength_m: Option<f64>,
     ref_pr_rate_64mm_s: i16,
     idx: &mut usize,
-) {
-    let Ok(Some(prr_mm_s)) = get_pr_rate_mm_s(doppler, idx) else {
-        meas.doppler_hz = F32_NOTVALID;
-        return;
-    };
-    meas.doppler_hz =
-        -((prr_mm_s + ref_pr_rate_64mm_s as i32 * 64) as f64 * 0.001 / wavelength_m) as f32;
+) -> SbfResult<()> {
+    // Always consume the rate, including when a carrier is unknown. RxTools
+    // reserves different rates for master and slave. -63 mm/s is valid.
+    let rate = get_pr_rate_mm_s(doppler, idx)?.filter(|&rate| rate != -268_435_455);
+    meas.doppler_hz = rate.zip(wavelength_m).map(|(prr_mm_s, lambda)| {
+        -((prr_mm_s + ref_pr_rate_64mm_s as i32 * 64) as f64 * 0.001 / lambda) as f32
+    });
+    Ok(())
 }
 
 fn add_slave_doppler(
     meas: &mut InternalMeasurement,
     master: &InternalMeasurement,
     doppler: Option<&Meas3DopplerBlock>,
-    wavelength_master_m: f64,
-    wavelength_slave_m: f64,
+    wavelength_master_m: Option<f64>,
+    wavelength_slave_m: Option<f64>,
     idx: &mut usize,
-) {
-    let Ok(Some(prr_mm_s)) = get_pr_rate_mm_s(doppler, idx) else {
-        meas.doppler_hz = F32_NOTVALID;
-        return;
+) -> SbfResult<()> {
+    let rate = get_pr_rate_mm_s(doppler, idx)?.filter(|&rate| rate != -1_048_575);
+    meas.doppler_hz = match (
+        rate,
+        master.doppler_hz,
+        wavelength_master_m,
+        wavelength_slave_m,
+    ) {
+        (Some(prr_mm_s), Some(doppler), Some(master_lambda), Some(slave_lambda)) => Some(
+            ((doppler as f64 * master_lambda * 1000.0 - prr_mm_s as f64) * 0.001 / slave_lambda)
+                as f32,
+        ),
+        _ => None,
     };
-    meas.doppler_hz = ((master.doppler_hz as f64 * wavelength_master_m * 1000.0 - prr_mm_s as f64)
-        * 0.001
-        / wavelength_slave_m) as f32;
+    Ok(())
+}
+
+#[cold]
+fn companion_truncated() -> SbfError {
+    SbfError::ParseError("Meas3 companion payload is truncated".into())
+}
+
+// Read the requested little-endian bit field, including one that ends on
+// the final byte. Never borrow bits from the following companion section.
+#[inline]
+fn bits(data: &[u8], idx: usize, width: usize) -> SbfResult<u32> {
+    let offset = idx / 8;
+    let end = (idx + width).div_ceil(8);
+    let bytes = data.get(offset..end).ok_or_else(companion_truncated)?;
+    let mut value = 0;
+    for (i, b) in bytes.iter().enumerate() {
+        value |= u32::from(*b) << (8 * i);
+    }
+    Ok((value >> (idx % 8)) & ((1 << width) - 1))
 }
 
 fn add_pp_info(
@@ -1504,71 +1656,58 @@ fn add_pp_info(
     pp: Option<&Meas3PpBlock>,
     pp1_idx: &mut usize,
     pp2_idx: &mut usize,
-) {
-    meas.raw_cn0_dbhz = ((meas.cn0_dbhz as i32 / 2) * 2).max(0) as u8;
-
-    let Some(pp) = pp else {
-        return;
+) -> SbfResult<()> {
+    meas.raw_cn0_dbhz = Some(((meas.cn0_dbhz as i32 / 2) * 2).max(0) as u8);
+    let Some(pp) = pp else { return Ok(()) };
+    let payload = pp.payload();
+    let start2 = usize::from(pp.flags_raw() >> 8) * 4;
+    let first = if start2 == 0 {
+        payload
+    } else {
+        payload.get(..start2).ok_or_else(companion_truncated)?
     };
-    // The first PP payload byte is the section-2 offset in 4-byte units. Older
-    // parsing accidentally folded it into `flags`; keep the decoder aligned to
-    // the wire format by splitting it out explicitly.
-    let Some((section2_offset_units, payload)) = pp.data.split_first() else {
-        return;
-    };
-
-    let Some(first_lo) = payload.get(*pp1_idx / 8) else {
-        return;
-    };
-    let Some(first_hi) = payload.get(*pp1_idx / 8 + 1) else {
-        return;
-    };
-    let dummy = *first_lo as u16 | (*first_hi as u16) << 8;
-    let val = dummy >> (*pp1_idx % 8);
-    let start2 = (*section2_offset_units as usize) * 4;
-
-    if (val & 1) != 0 {
+    let val = bits(first, *pp1_idx, 5)?;
+    if val & 1 != 0 {
         meas.flags |= MEASFLAG_APMEINSYNC;
     }
-    meas.lock_count = ((val >> 1) & 0x0f) as u8;
+    meas.lock_count = (val >> 1) as u8;
     *pp1_idx += 5;
-
-    if start2 != 0 && payload.get(start2).map(|value| value & 0x0f) == Some(0) {
-        if let (Some(lo), Some(hi)) = (
-            payload.get(*pp2_idx / 8 + start2 + 2),
-            payload.get(*pp2_idx / 8 + start2 + 3),
-        ) {
-            let dummy = *lo as u16 | (*hi as u16) << 8;
-            let val = dummy >> (*pp2_idx % 8);
-            if (val & 1) == 0 {
-                *pp2_idx += 1;
+    if start2 != 0 && payload.get(start2).ok_or_else(companion_truncated)? & 0x0f == 0 {
+        let section = payload.get(start2 + 2..).ok_or_else(companion_truncated)?;
+        // The optional raw-C/N0 section can run out before the lock
+        // records do. Never fill a missing value from the next frame.
+        if *pp2_idx >= section.len() * 8 {
+            meas.raw_cn0_dbhz = None;
+        } else if bits(section, *pp2_idx, 1)? == 0 {
+            *pp2_idx += 1;
+        } else {
+            let base = if is_gps_p_code(meas.signal_type) {
+                0
             } else {
-                meas.raw_cn0_dbhz = (((val >> 1) & 0x1f) * 2) as u8;
-                if !is_gps_p_code(meas.signal_type) {
-                    meas.raw_cn0_dbhz = meas.raw_cn0_dbhz.saturating_add(10);
-                }
-                *pp2_idx += 6;
-            }
+                10
+            };
+            meas.raw_cn0_dbhz = bits(section, *pp2_idx + 1, 5)
+                .ok()
+                .map(|value| base + (value * 2) as u8);
+            *pp2_idx += 6;
         }
     }
+    Ok(())
 }
 
-fn add_mp_info(meas: &mut InternalMeasurement, mp: Option<&Meas3MpBlock>, idx: &mut usize) {
-    let Some(mp) = mp else {
-        meas.mp_mm = 0;
-        meas.carrier_mp_1_512c = 0;
-        return;
+fn add_mp_info(
+    meas: &mut InternalMeasurement,
+    mp: Option<&Meas3MpBlock>,
+    idx: &mut usize,
+) -> SbfResult<()> {
+    let Some(mp) = mp else { return Ok(()) };
+    let data = mp.payload();
+    let width = match bits(data, *idx, 2)? {
+        0 => 2,
+        1 | 2 => 14,
+        _ => 21,
     };
-    let Some(base) = mp.data.get(*idx / 8) else {
-        meas.mp_mm = 0;
-        meas.carrier_mp_1_512c = 0;
-        return;
-    };
-    let value = *base as u32
-        | (mp.data.get(*idx / 8 + 1).copied().unwrap_or(0) as u32) << 8
-        | (mp.data.get(*idx / 8 + 2).copied().unwrap_or(0) as u32) << 16
-        | (mp.data.get(*idx / 8 + 3).copied().unwrap_or(0) as u32) << 24;
-    let value = value >> (*idx % 8);
+    let value = bits(data, *idx, width)?;
     match value & 3 {
         0 => {
             meas.mp_mm = 0;
@@ -1602,6 +1741,7 @@ fn add_mp_info(meas: &mut InternalMeasurement, mp: Option<&Meas3MpBlock>, idx: &
             *idx += 21;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1627,7 +1767,7 @@ mod tests {
     }
 
     fn parse_doppler_block(payload: &[u8]) -> Meas3DopplerBlock {
-        let mut body = vec![0u8; 1];
+        let mut body = vec![0u8; 2];
         body.extend_from_slice(payload);
         let raw = build_sbf_block(block_ids::MEAS3_DOPPLER, &body);
         let (block, _) = SbfBlock::parse(&raw).unwrap();
@@ -1668,7 +1808,7 @@ mod tests {
             panic!("expected Meas3Ranges");
         };
 
-        let mut decoder = Meas3Decoder::new();
+        let mut decoder = Meas3Decoder::default();
         let epoch = decoder.decode(&ranges, None, None, None, None).unwrap();
         assert_eq!(epoch.antenna_id, 0);
         assert!(epoch.is_reference_epoch);
@@ -1736,11 +1876,11 @@ mod tests {
         buf.push(0x55);
         buf.extend_from_slice(&pr_rate_64mm_s.to_le_bytes());
 
-        let (_, _, _, decoded_pr_rate, consumed) = decode_master(
+        let decoded = decode_master(
             &buf,
             MasterDecodeContext {
                 signal_table: &signal_table,
-                glonass_fn: 0,
+                glonass_fn: None,
                 short_pr_base_m: PR_BASE_M[Meas3SatSystem::Gps as usize],
                 sig_idx_master_short: 0,
                 reference_sat: &reference_sat,
@@ -1750,8 +1890,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(decoded_pr_rate, pr_rate_64mm_s);
-        assert_eq!(consumed, 13);
+        assert_eq!(decoded.pr_rate_64mm_s, pr_rate_64mm_s);
+        assert_eq!(decoded.consumed, 13);
     }
 
     #[test]
@@ -1771,7 +1911,7 @@ mod tests {
             &buf,
             MasterDecodeContext {
                 signal_table: &signal_table,
-                glonass_fn: 0,
+                glonass_fn: None,
                 short_pr_base_m: PR_BASE_M[Meas3SatSystem::Gps as usize],
                 sig_idx_master_short: 0,
                 reference_sat: &reference_sat,
@@ -1785,22 +1925,29 @@ mod tests {
     }
 
     #[test]
-    fn master_doppler_marks_three_byte_dnu_as_invalid() {
-        let doppler = parse_doppler_block(&encode_pr_rate((1 << 20) - 1, 3, true));
+    fn master_doppler_marks_four_byte_dnu_as_invalid() {
+        let doppler = parse_doppler_block(&encode_pr_rate((1 << 28) - 1, 4, true));
         let mut meas = InternalMeasurement::default();
         let mut idx = 0usize;
 
-        add_master_doppler(&mut meas, Some(&doppler), L1_WAVELENGTH, 0, &mut idx);
+        add_master_doppler(
+            &mut meas,
+            Some(&doppler),
+            wavelength_for_signal(SignalType::L1CA, None),
+            0,
+            &mut idx,
+        )
+        .unwrap();
 
-        assert_eq!(idx, 3);
-        assert_eq!(meas.doppler_hz, F32_NOTVALID);
+        assert_eq!(idx, 4);
+        assert_eq!(meas.doppler_hz, None);
     }
 
     #[test]
-    fn slave_doppler_marks_four_byte_dnu_as_invalid() {
-        let doppler = parse_doppler_block(&encode_pr_rate((1 << 28) - 1, 4, true));
+    fn slave_doppler_marks_three_byte_dnu_as_invalid() {
+        let doppler = parse_doppler_block(&encode_pr_rate((1 << 20) - 1, 3, true));
         let master = InternalMeasurement {
-            doppler_hz: 125.0,
+            doppler_hz: Some(125.0),
             ..Default::default()
         };
         let mut meas = InternalMeasurement::default();
@@ -1810,13 +1957,57 @@ mod tests {
             &mut meas,
             &master,
             Some(&doppler),
-            L1_WAVELENGTH,
-            L2_WAVELENGTH,
+            wavelength_for_signal(SignalType::L1CA, None),
+            wavelength_for_signal(SignalType::L2C, None),
             &mut idx,
-        );
+        )
+        .unwrap();
 
-        assert_eq!(idx, 4);
-        assert_eq!(meas.doppler_hz, F32_NOTVALID);
+        assert_eq!(idx, 3);
+        assert_eq!(meas.doppler_hz, None);
+    }
+
+    #[test]
+    fn short_negative_extrema_are_valid_doppler_rates() {
+        for (width, magnitude) in [(1, 63), (2, 8191)] {
+            let d = parse_doppler_block(&encode_pr_rate(magnitude, width, true));
+            let mut master = InternalMeasurement::default();
+            add_master_doppler(
+                &mut master,
+                Some(&d),
+                wavelength_for_signal(SignalType::L1CA, None),
+                0,
+                &mut 0,
+            )
+            .unwrap();
+            assert_eq!(
+                master.doppler_hz,
+                Some((magnitude as f64 * 0.001 / (SPEED_OF_LIGHT_M_S / 1_575.42e6)) as f32)
+            );
+            let mut slave = InternalMeasurement::default();
+            add_slave_doppler(
+                &mut slave,
+                &master,
+                Some(&d),
+                wavelength_for_signal(SignalType::L1CA, None),
+                wavelength_for_signal(SignalType::L2C, None),
+                &mut 0,
+            )
+            .unwrap();
+            assert_ne!(slave.doppler_hz, None);
+        }
+    }
+
+    #[test]
+    fn optional_pp_cn0_end_does_not_lose_lock_information() {
+        let mut set = Meas3BlockSet::default();
+        let raw = build_sbf_block(block_ids::MEAS3_PP, &[0, 1, 0x13, 0, 0, 0, 0, 0, 0, 0]);
+        set.insert_owned(SbfBlock::parse(&raw).unwrap().0);
+        let mut m = InternalMeasurement::default();
+        add_pp_info(&mut m, set.pp.as_ref(), &mut 0, &mut 16).unwrap();
+        assert_eq!(m.lock_count, 9);
+        assert_eq!(m.raw_cn0_dbhz, None);
+        assert!(add_pp_info(&mut m, set.pp.as_ref(), &mut 30, &mut 0).is_err());
     }
 
     #[test]
@@ -1853,14 +2044,101 @@ mod tests {
         let mut pp1_idx = 0usize;
         let mut pp2_idx = 0usize;
 
-        add_pp_info(&mut meas, Some(&pp), &mut pp1_idx, &mut pp2_idx);
+        add_pp_info(&mut meas, Some(&pp), &mut pp1_idx, &mut pp2_idx).unwrap();
 
         assert_eq!(pp.flags, 0x05);
         assert_eq!(pp.antenna_id(), 0x05);
         assert_eq!(meas.lock_count, 9);
-        assert_eq!(meas.raw_cn0_dbhz, 42);
+        assert_eq!(meas.raw_cn0_dbhz, Some(42));
         assert_ne!(meas.flags & MEASFLAG_APMEINSYNC, 0);
         assert_eq!(pp1_idx, 5);
         assert_eq!(pp2_idx, 6);
+    }
+
+    #[test]
+    fn doppler_final_value_uses_only_its_encoded_width() {
+        for width in 1..=4 {
+            let payload = encode_pr_rate(17, width, true);
+            let mut block = parse_doppler_block(&payload);
+            block.data.truncate(width + 1);
+            let mut cursor = 0;
+            assert_eq!(
+                get_pr_rate_mm_s(Some(&block), &mut cursor).unwrap(),
+                Some(-17)
+            );
+            assert_eq!(cursor, width);
+            block.data.pop();
+            assert!(get_pr_rate_mm_s(Some(&block), &mut 0).is_err());
+        }
+    }
+
+    fn ranges(week: u16, tow: u32, antenna: u8) -> SbfBlock {
+        let mut frame = build_sbf_block(block_ids::MEAS3_RANGES, &[0, 0, 0, 0, 0x50 | antenna, 0]);
+        frame[8..12].copy_from_slice(&tow.to_le_bytes());
+        frame[12..14].copy_from_slice(&week.to_le_bytes());
+        SbfBlock::parse(&frame).unwrap().0
+    }
+
+    #[test]
+    fn reuse_clears_disappearing_satellites_and_failed_epochs() {
+        let mut reusable = Meas3Decoder::new();
+        let mut owned = Meas3Decoder::new();
+        let mut set = Meas3BlockSet::default();
+        set.insert_owned(ranges(2415, 0, 0));
+        for mask in [3u8, 1, 0, 4, 7] {
+            let b = set.ranges.as_mut().unwrap();
+            b.constellations = 1;
+            b.data = vec![1, mask];
+            for _ in 0..mask.count_ones() {
+                b.data
+                    .extend_from_slice(&(1u32 | (1000 << 1) | (10 << 23)).to_le_bytes());
+                b.data.extend_from_slice(&10000u32.to_le_bytes());
+            }
+            let expected = owned.decode_block_set(&set).unwrap();
+            let actual = reusable.decode_reusing(&set).unwrap();
+            assert_eq!(actual.num_measurements(), mask.count_ones() as usize);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+        set.ranges.as_mut().unwrap().data.pop();
+        assert!(reusable.decode_reusing(&set).is_err());
+        set.insert_owned(ranges(2415, 1, 0));
+        assert!(reusable.decode_reusing(&set).unwrap().satellites.is_empty());
+    }
+
+    #[test]
+    fn assembler_isolates_week_and_antenna() {
+        let mut a = Meas3EpochAssembler::default();
+        assert!(a.push(ranges(5, 0, 1)).unwrap().is_empty());
+        assert!(a.push(ranges(5, 0, 0)).unwrap().is_empty());
+        let sets = a.push(ranges(6, 0, 0)).unwrap();
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].antenna_id(), Some(0));
+        assert_eq!(sets[1].antenna_id(), Some(1));
+        assert_eq!(a.finish()[0].wnc(), Some(6));
+        assert!(a.finish().is_empty());
+    }
+
+    #[test]
+    fn malformed_reference_does_not_poison_decoder() {
+        let mut decoder = Meas3Decoder::default();
+        let mut set = Meas3BlockSet::default();
+        set.insert_owned(ranges(5, 0, 0));
+        let epoch = decoder.decode_block_set(&set).unwrap();
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(&epoch).unwrap();
+            let back: Meas3DecodedEpoch = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.wnc(), 5);
+        }
+        assert!(epoch.is_reference_epoch);
+        set.insert_owned(ranges(6, 0, 0));
+        set.ranges.as_mut().unwrap().constellations = 1;
+        assert!(decoder.decode_block_set(&set).is_err());
+        set.insert_owned(ranges(6, 1, 0));
+        assert!(decoder.decode_block_set(&set).is_err());
+        set.insert_owned(ranges(5, 1, 0));
+        assert!(decoder.decode_block_set(&set).is_ok());
+        decoder.reset();
+        assert!(decoder.decode_block_set(&set).is_err());
     }
 }

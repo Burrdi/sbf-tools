@@ -1,16 +1,14 @@
 //! Time blocks (ReceiverTime, xPPSOffset, ExtEvent, ExtEventPVT, EndOfPVT)
 
+use super::dnu::{degrees_or_none, f32_or_none, f64_or_none, u8_or_none};
+#[cfg(test)]
+use super::dnu::{F32_DNU, F64_DNU, U16_DNU};
+use super::{block_ids, DecodeFields};
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 use crate::types::{PvtError, PvtMode};
 
-use super::block_ids;
-use super::dnu::{f32_or_none, f64_or_none, u8_or_none, U16_DNU};
-use super::position::BaseVectorGeodBlock;
-use super::SbfBlockParse;
-
-#[cfg(test)]
-use super::dnu::{F32_DNU, F64_DNU};
+use super::position::{cartesian_pvt, geodetic_pvt, pvt_block, BaseVectorGeodBlock, PvtTail};
 
 // ============================================================================
 // Constants
@@ -24,6 +22,7 @@ use super::dnu::{F32_DNU, F64_DNU};
 ///
 /// UTC time from the receiver.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReceiverTimeBlock {
     tow_ms: u32,
     wnc: u16,
@@ -99,10 +98,8 @@ impl ReceiverTimeBlock {
     }
 }
 
-impl SbfBlockParse for ReceiverTimeBlock {
-    const BLOCK_ID: u16 = block_ids::RECEIVER_TIME;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for ReceiverTimeBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 20 {
             return Err(SbfError::ParseError("ReceiverTime too short".into()));
         }
@@ -154,6 +151,7 @@ impl SbfBlockParse for ReceiverTimeBlock {
 ///
 /// PPS offset and synchronization details.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PpsOffsetBlock {
     tow_ms: u32,
     wnc: u16,
@@ -187,10 +185,8 @@ impl PpsOffsetBlock {
     }
 }
 
-impl SbfBlockParse for PpsOffsetBlock {
-    const BLOCK_ID: u16 = block_ids::PPS_OFFSET;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for PpsOffsetBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 18 {
             return Err(SbfError::ParseError("xPPSOffset too short".into()));
         }
@@ -217,6 +213,7 @@ impl SbfBlockParse for PpsOffsetBlock {
 ///
 /// External event timing information.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExtEventBlock {
     tow_ms: u32,
     wnc: u16,
@@ -262,15 +259,15 @@ impl ExtEventBlock {
     ///
     /// Kept for compatibility with existing ms-based callers.
     pub fn rx_clk_bias_ms(&self) -> Option<f64> {
-        self.rx_clk_bias_seconds().map(|value| value * 1e3)
+        self.rx_clk_bias_seconds()
+            .map(|value| value * 1e3)
+            .filter(|v| v.is_finite())
     }
 }
 
-impl SbfBlockParse for ExtEventBlock {
-    const BLOCK_ID: u16 = block_ids::EXT_EVENT;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 28 {
+impl DecodeFields for ExtEventBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        if data.len() < 26 || (header.block_rev >= 1 && data.len() < 28) {
             return Err(SbfError::ParseError("ExtEvent too short".into()));
         }
 
@@ -278,7 +275,9 @@ impl SbfBlockParse for ExtEventBlock {
         let polarity = data[13];
         let offset_s = f32::from_le_bytes(data[14..18].try_into().unwrap());
         let rx_clk_bias_s = f64::from_le_bytes(data[18..26].try_into().unwrap());
-        let pvt_age = u16::from_le_bytes([data[26], data[27]]);
+        let pvt_age = data
+            .get(26..28)
+            .map_or(u16::MAX, |age| u16::from_le_bytes([age[0], age[1]]));
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -296,373 +295,14 @@ impl SbfBlockParse for ExtEventBlock {
 // ExtEventPVT Blocks
 // ============================================================================
 
-/// ExtEventPVTCartesian block (Block ID 4037)
-///
-/// External event timing with PVT solution in ECEF coordinates.
-#[derive(Debug, Clone)]
-pub struct ExtEventPvtCartesianBlock {
-    tow_ms: u32,
-    wnc: u16,
-    mode: u8,
-    error: u8,
-    x_m: f64,
-    y_m: f64,
-    z_m: f64,
-    undulation_m: f32,
-    vx_mps: f32,
-    vy_mps: f32,
-    vz_mps: f32,
-    cog_deg: f32,
-    rx_clk_bias_ms: f64,
-    rx_clk_drift_ppm: f32,
-    pub time_system: u8,
-    pub datum: u8,
-    nr_sv: u8,
-    pub wa_corr_info: u8,
-    pub reference_id: u16,
-    mean_corr_age_raw: u16,
-    pub signal_info: u32,
-    pub alert_flag: u8,
-    pub nr_bases: u8,
-}
-
-impl ExtEventPvtCartesianBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-
-    pub fn mode(&self) -> PvtMode {
-        PvtMode::from_mode_byte(self.mode)
-    }
-    pub fn mode_raw(&self) -> u8 {
-        self.mode
-    }
-    pub fn error(&self) -> PvtError {
-        PvtError::from_error_byte(self.error)
-    }
-    pub fn error_raw(&self) -> u8 {
-        self.error
-    }
-    pub fn has_fix(&self) -> bool {
-        self.mode().has_fix() && self.error().is_ok()
-    }
-
-    // ECEF position
-    pub fn x_m(&self) -> Option<f64> {
-        f64_or_none(self.x_m)
-    }
-    pub fn y_m(&self) -> Option<f64> {
-        f64_or_none(self.y_m)
-    }
-    pub fn z_m(&self) -> Option<f64> {
-        f64_or_none(self.z_m)
-    }
-    pub fn undulation_m(&self) -> Option<f32> {
-        f32_or_none(self.undulation_m)
-    }
-
-    // Velocity
-    pub fn vx_mps(&self) -> Option<f32> {
-        f32_or_none(self.vx_mps)
-    }
-    pub fn vy_mps(&self) -> Option<f32> {
-        f32_or_none(self.vy_mps)
-    }
-    pub fn vz_mps(&self) -> Option<f32> {
-        f32_or_none(self.vz_mps)
-    }
-    pub fn course_over_ground_deg(&self) -> Option<f32> {
-        f32_or_none(self.cog_deg)
-    }
-
-    // Clock
-    pub fn clock_bias_ms(&self) -> Option<f64> {
-        f64_or_none(self.rx_clk_bias_ms)
-    }
-    pub fn clock_drift_ppm(&self) -> Option<f32> {
-        f32_or_none(self.rx_clk_drift_ppm)
-    }
-
-    // Correction age
-    pub fn mean_corr_age_seconds(&self) -> Option<f32> {
-        if self.mean_corr_age_raw == U16_DNU {
-            None
-        } else {
-            Some(self.mean_corr_age_raw as f32 * 0.01)
-        }
-    }
-    pub fn mean_corr_age_raw(&self) -> u16 {
-        self.mean_corr_age_raw
-    }
-
-    /// Number of satellites used in the PVT computation.
-    ///
-    /// Returns `0` when the SBF `NrSV` field is not available (`255`). Use
-    /// [`Self::num_satellites_opt`] to distinguish unavailable from a real zero.
-    pub fn num_satellites(&self) -> u8 {
-        u8_or_none(self.nr_sv).unwrap_or(0)
-    }
-    /// Number of satellites used in the PVT computation, or `None` when unavailable.
-    pub fn num_satellites_opt(&self) -> Option<u8> {
-        u8_or_none(self.nr_sv)
-    }
-    /// Raw `NrSV` field from the SBF block.
-    pub fn num_satellites_raw(&self) -> u8 {
-        self.nr_sv
-    }
-}
-
-impl SbfBlockParse for ExtEventPvtCartesianBlock {
-    const BLOCK_ID: u16 = block_ids::EXT_EVENT_PVT_CARTESIAN;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 84 {
-            return Err(SbfError::ParseError(
-                "ExtEventPVTCartesian too short".into(),
-            ));
-        }
-
-        let mode = data[12];
-        let error = data[13];
-        let x_m = f64::from_le_bytes(data[14..22].try_into().unwrap());
-        let y_m = f64::from_le_bytes(data[22..30].try_into().unwrap());
-        let z_m = f64::from_le_bytes(data[30..38].try_into().unwrap());
-        let undulation_m = f32::from_le_bytes(data[38..42].try_into().unwrap());
-        let vx_mps = f32::from_le_bytes(data[42..46].try_into().unwrap());
-        let vy_mps = f32::from_le_bytes(data[46..50].try_into().unwrap());
-        let vz_mps = f32::from_le_bytes(data[50..54].try_into().unwrap());
-        let cog_deg = f32::from_le_bytes(data[54..58].try_into().unwrap());
-        let rx_clk_bias_ms = f64::from_le_bytes(data[58..66].try_into().unwrap());
-        let rx_clk_drift_ppm = f32::from_le_bytes(data[66..70].try_into().unwrap());
-        let time_system = data[70];
-        let datum = data[71];
-        let nr_sv = data[72];
-        let wa_corr_info = data[73];
-        let reference_id = u16::from_le_bytes([data[74], data[75]]);
-        let mean_corr_age_raw = u16::from_le_bytes([data[76], data[77]]);
-        let signal_info = u32::from_le_bytes(data[78..82].try_into().unwrap());
-        let alert_flag = data[82];
-        let nr_bases = data[83];
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            mode,
-            error,
-            x_m,
-            y_m,
-            z_m,
-            undulation_m,
-            vx_mps,
-            vy_mps,
-            vz_mps,
-            cog_deg,
-            rx_clk_bias_ms,
-            rx_clk_drift_ppm,
-            time_system,
-            datum,
-            nr_sv,
-            wa_corr_info,
-            reference_id,
-            mean_corr_age_raw,
-            signal_info,
-            alert_flag,
-            nr_bases,
-        })
-    }
-}
-
-/// ExtEventPVTGeodetic block (Block ID 4038)
-///
-/// External event timing with PVT solution in geodetic coordinates.
-#[derive(Debug, Clone)]
-pub struct ExtEventPvtGeodeticBlock {
-    tow_ms: u32,
-    wnc: u16,
-    mode: u8,
-    error: u8,
-    latitude_rad: f64,
-    longitude_rad: f64,
-    height_m: f64,
-    undulation_m: f32,
-    vn_mps: f32,
-    ve_mps: f32,
-    vu_mps: f32,
-    cog_deg: f32,
-    rx_clk_bias_ms: f64,
-    rx_clk_drift_ppm: f32,
-    pub time_system: u8,
-    pub datum: u8,
-    nr_sv: u8,
-    pub wa_corr_info: u8,
-    pub reference_id: u16,
-    mean_corr_age_raw: u16,
-    pub signal_info: u32,
-    pub alert_flag: u8,
-    pub nr_bases: u8,
-}
-
-impl ExtEventPvtGeodeticBlock {
-    pub fn tow_seconds(&self) -> f64 {
-        self.tow_ms as f64 * 0.001
-    }
-    pub fn tow_ms(&self) -> u32 {
-        self.tow_ms
-    }
-    pub fn wnc(&self) -> u16 {
-        self.wnc
-    }
-
-    pub fn mode(&self) -> PvtMode {
-        PvtMode::from_mode_byte(self.mode)
-    }
-    pub fn mode_raw(&self) -> u8 {
-        self.mode
-    }
-    pub fn error(&self) -> PvtError {
-        PvtError::from_error_byte(self.error)
-    }
-    pub fn error_raw(&self) -> u8 {
-        self.error
-    }
-    pub fn has_fix(&self) -> bool {
-        self.mode().has_fix() && self.error().is_ok()
-    }
-
-    // Position
-    pub fn latitude_deg(&self) -> Option<f64> {
-        f64_or_none(self.latitude_rad).map(|value| value.to_degrees())
-    }
-    pub fn longitude_deg(&self) -> Option<f64> {
-        f64_or_none(self.longitude_rad).map(|value| value.to_degrees())
-    }
-    pub fn latitude_rad(&self) -> f64 {
-        self.latitude_rad
-    }
-    pub fn longitude_rad(&self) -> f64 {
-        self.longitude_rad
-    }
-    pub fn height_m(&self) -> Option<f64> {
-        f64_or_none(self.height_m)
-    }
-    pub fn undulation_m(&self) -> Option<f32> {
-        f32_or_none(self.undulation_m)
-    }
-
-    // Velocity
-    pub fn velocity_north_mps(&self) -> Option<f32> {
-        f32_or_none(self.vn_mps)
-    }
-    pub fn velocity_east_mps(&self) -> Option<f32> {
-        f32_or_none(self.ve_mps)
-    }
-    pub fn velocity_up_mps(&self) -> Option<f32> {
-        f32_or_none(self.vu_mps)
-    }
-    pub fn course_over_ground_deg(&self) -> Option<f32> {
-        f32_or_none(self.cog_deg)
-    }
-
-    // Clock
-    pub fn clock_bias_ms(&self) -> Option<f64> {
-        f64_or_none(self.rx_clk_bias_ms)
-    }
-    pub fn clock_drift_ppm(&self) -> Option<f32> {
-        f32_or_none(self.rx_clk_drift_ppm)
-    }
-
-    // Correction age
-    pub fn mean_corr_age_seconds(&self) -> Option<f32> {
-        if self.mean_corr_age_raw == U16_DNU {
-            None
-        } else {
-            Some(self.mean_corr_age_raw as f32 * 0.01)
-        }
-    }
-    pub fn mean_corr_age_raw(&self) -> u16 {
-        self.mean_corr_age_raw
-    }
-
-    /// Number of satellites used in the PVT computation.
-    ///
-    /// Returns `0` when the SBF `NrSV` field is not available (`255`). Use
-    /// [`Self::num_satellites_opt`] to distinguish unavailable from a real zero.
-    pub fn num_satellites(&self) -> u8 {
-        u8_or_none(self.nr_sv).unwrap_or(0)
-    }
-    /// Number of satellites used in the PVT computation, or `None` when unavailable.
-    pub fn num_satellites_opt(&self) -> Option<u8> {
-        u8_or_none(self.nr_sv)
-    }
-    /// Raw `NrSV` field from the SBF block.
-    pub fn num_satellites_raw(&self) -> u8 {
-        self.nr_sv
-    }
-}
-
-impl SbfBlockParse for ExtEventPvtGeodeticBlock {
-    const BLOCK_ID: u16 = block_ids::EXT_EVENT_PVT_GEODETIC;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 84 {
-            return Err(SbfError::ParseError("ExtEventPVTGeodetic too short".into()));
-        }
-
-        let mode = data[12];
-        let error = data[13];
-        let latitude_rad = f64::from_le_bytes(data[14..22].try_into().unwrap());
-        let longitude_rad = f64::from_le_bytes(data[22..30].try_into().unwrap());
-        let height_m = f64::from_le_bytes(data[30..38].try_into().unwrap());
-        let undulation_m = f32::from_le_bytes(data[38..42].try_into().unwrap());
-        let vn_mps = f32::from_le_bytes(data[42..46].try_into().unwrap());
-        let ve_mps = f32::from_le_bytes(data[46..50].try_into().unwrap());
-        let vu_mps = f32::from_le_bytes(data[50..54].try_into().unwrap());
-        let cog_deg = f32::from_le_bytes(data[54..58].try_into().unwrap());
-        let rx_clk_bias_ms = f64::from_le_bytes(data[58..66].try_into().unwrap());
-        let rx_clk_drift_ppm = f32::from_le_bytes(data[66..70].try_into().unwrap());
-        let time_system = data[70];
-        let datum = data[71];
-        let nr_sv = data[72];
-        let wa_corr_info = data[73];
-        let reference_id = u16::from_le_bytes([data[74], data[75]]);
-        let mean_corr_age_raw = u16::from_le_bytes([data[76], data[77]]);
-        let signal_info = u32::from_le_bytes(data[78..82].try_into().unwrap());
-        let alert_flag = data[82];
-        let nr_bases = data[83];
-
-        Ok(Self {
-            tow_ms: header.tow_ms,
-            wnc: header.wnc,
-            mode,
-            error,
-            latitude_rad,
-            longitude_rad,
-            height_m,
-            undulation_m,
-            vn_mps,
-            ve_mps,
-            vu_mps,
-            cog_deg,
-            rx_clk_bias_ms,
-            rx_clk_drift_ppm,
-            time_system,
-            datum,
-            nr_sv,
-            wa_corr_info,
-            reference_id,
-            mean_corr_age_raw,
-            signal_info,
-            alert_flag,
-            nr_bases,
-        })
-    }
-}
+cartesian_pvt!(
+    ExtEventPvtCartesianBlock,
+    "ExtEventPVTCartesian (4037), ECEF solution at an external event."
+);
+geodetic_pvt!(
+    ExtEventPvtGeodeticBlock,
+    "ExtEventPVTGeodetic (4038), geodetic solution at an external event."
+);
 
 // ============================================================================
 // ExtEventBaseVectGeod / ExtEventAttEuler
@@ -670,6 +310,7 @@ impl SbfBlockParse for ExtEventPvtGeodeticBlock {
 
 /// ExtEventBaseVectGeod (4217) — base vectors at event time.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExtEventBaseVectGeodBlock(pub BaseVectorGeodBlock);
 
 impl std::ops::Deref for ExtEventBaseVectGeodBlock {
@@ -680,16 +321,15 @@ impl std::ops::Deref for ExtEventBaseVectGeodBlock {
     }
 }
 
-impl SbfBlockParse for ExtEventBaseVectGeodBlock {
-    const BLOCK_ID: u16 = block_ids::EXT_EVENT_BASE_VECT_GEOD;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        Ok(Self(BaseVectorGeodBlock::parse(header, data)?))
+impl DecodeFields for ExtEventBaseVectGeodBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        Ok(Self(BaseVectorGeodBlock::decode_fields(header, data)?))
     }
 }
 
 /// ExtEventAttEuler (4237) — attitude at event time.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExtEventAttEulerBlock {
     tow_ms: u32,
     wnc: u16,
@@ -755,25 +395,42 @@ impl ExtEventAttEulerBlock {
     }
 }
 
-impl SbfBlockParse for ExtEventAttEulerBlock {
-    const BLOCK_ID: u16 = block_ids::EXT_EVENT_ATT_EULER;
+impl DecodeFields for ExtEventAttEulerBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        // mosaic-X5 4.15.1, ExtEventAttEuler table, Reserved is u2.
+        Self::parse_at(header, data, 18)
+    }
+}
 
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        if data.len() < 42 {
-            return Err(SbfError::ParseError("ExtEventAttEuler too short".into()));
+impl ExtEventAttEulerBlock {
+    /// Decode the alternate 4237 layout in RxTools sbfdef.h 3.1.13.
+    /// It has one reserved byte before Heading. Both layouts have the same
+    /// ID, revision and padded size, so choose this only for a known source.
+    pub fn from_rxtools_frame(frame: &crate::SbfFrame<'_>) -> SbfResult<Self> {
+        if frame.header().block_id != block_ids::EXT_EVENT_ATT_EULER {
+            return Err(SbfError::ParseError("Expected ExtEventAttEuler".into()));
         }
+        Self::parse_at(frame.header(), &frame.bytes()[2..], 17)
+    }
+
+    fn parse_at(header: &SbfHeader, data: &[u8], start: usize) -> SbfResult<Self> {
+        let angles = data
+            .get(start..start + 24)
+            .ok_or_else(|| SbfError::ParseError("ExtEventAttEuler too short".into()))?;
+        let float =
+            |offset: usize| f32::from_le_bytes(angles[offset..offset + 4].try_into().unwrap());
         Ok(Self {
             tow_ms: header.tow_ms,
             wnc: header.wnc,
             nr_sv: data[12],
             error: data[13],
             mode: u16::from_le_bytes(data[14..16].try_into().unwrap()),
-            heading_deg: f32::from_le_bytes(data[18..22].try_into().unwrap()),
-            pitch_deg: f32::from_le_bytes(data[22..26].try_into().unwrap()),
-            roll_deg: f32::from_le_bytes(data[26..30].try_into().unwrap()),
-            pitch_rate_dps: f32::from_le_bytes(data[30..34].try_into().unwrap()),
-            roll_rate_dps: f32::from_le_bytes(data[34..38].try_into().unwrap()),
-            heading_rate_dps: f32::from_le_bytes(data[38..42].try_into().unwrap()),
+            heading_deg: float(0),
+            pitch_deg: float(4),
+            roll_deg: float(8),
+            pitch_rate_dps: float(12),
+            roll_rate_dps: float(16),
+            heading_rate_dps: float(20),
         })
     }
 }
@@ -786,6 +443,7 @@ impl SbfBlockParse for ExtEventAttEulerBlock {
 ///
 /// Marker indicating end of PVT-related blocks for current epoch.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EndOfPvtBlock {
     tow_ms: u32,
     wnc: u16,
@@ -803,10 +461,8 @@ impl EndOfPvtBlock {
     }
 }
 
-impl SbfBlockParse for EndOfPvtBlock {
-    const BLOCK_ID: u16 = block_ids::END_OF_PVT;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for EndOfPvtBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         // Minimal block - just TOW and WNc from header
         if data.len() < 12 {
             return Err(SbfError::ParseError("EndOfPVT too short".into()));
@@ -823,6 +479,7 @@ impl SbfBlockParse for EndOfPvtBlock {
 mod tests {
     use super::*;
     use crate::header::SbfHeader;
+    use crate::SbfBlockParse;
 
     fn header_for(block_id: u16, data_len: usize, tow_ms: u32, wnc: u16) -> SbfHeader {
         SbfHeader {
@@ -993,6 +650,11 @@ mod tests {
             signal_info: 0,
             alert_flag: 0,
             nr_bases: 0,
+            ppp_info: 0,
+            latency_raw: U16_DNU,
+            h_accuracy_raw: U16_DNU,
+            v_accuracy_raw: U16_DNU,
+            misc: None,
         };
 
         assert!((block.mean_corr_age_seconds().unwrap() - 2.5).abs() < 1e-6);
@@ -1024,6 +686,11 @@ mod tests {
             signal_info: 0,
             alert_flag: 0,
             nr_bases: 0,
+            ppp_info: 0,
+            latency_raw: U16_DNU,
+            h_accuracy_raw: U16_DNU,
+            v_accuracy_raw: U16_DNU,
+            misc: None,
         };
 
         assert!(block.x_m().is_none());
@@ -1098,6 +765,11 @@ mod tests {
             signal_info: 0,
             alert_flag: 0,
             nr_bases: 0,
+            ppp_info: 0,
+            latency_raw: U16_DNU,
+            h_accuracy_raw: U16_DNU,
+            v_accuracy_raw: U16_DNU,
+            misc: None,
         };
 
         assert!((block.latitude_deg().unwrap() - 57.2958).abs() < 1e-3);
@@ -1131,6 +803,11 @@ mod tests {
             signal_info: 0,
             alert_flag: 0,
             nr_bases: 0,
+            ppp_info: 0,
+            latency_raw: U16_DNU,
+            h_accuracy_raw: U16_DNU,
+            v_accuracy_raw: U16_DNU,
+            misc: None,
         };
 
         assert!(block.latitude_deg().is_none());

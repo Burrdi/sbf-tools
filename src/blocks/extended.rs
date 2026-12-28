@@ -5,15 +5,15 @@
 use crate::error::{SbfError, SbfResult};
 use crate::header::SbfHeader;
 
-use super::block_ids;
 use super::dnu::{f32_or_none, f64_or_none};
 use super::navigation::GpsNavBlock;
-use super::SbfBlockParse;
+use super::DecodeFields;
 
 // --- Raw navigation (RxChannel + u32 NAVBits array) ---------------------------------
 
 /// GEORawL5 (4021) — SBAS L5 navigation message.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeoRawL5Block {
     tow_ms: u32,
     wnc: u16,
@@ -23,8 +23,8 @@ pub struct GeoRawL5Block {
     pub source: u8,
     pub freq_nr: u8,
     pub rx_channel: u8,
-    /// Raw `NAVBits` payload (`16` × `u32` = 64 bytes).
-    pub nav_bits: [u8; 64],
+    /// Raw `NAVBits` payload (eight 32-bit words, 32 bytes).
+    pub nav_bits: [u8; 32],
 }
 
 impl GeoRawL5Block {
@@ -42,16 +42,14 @@ impl GeoRawL5Block {
     }
 }
 
-impl SbfBlockParse for GeoRawL5Block {
-    const BLOCK_ID: u16 = block_ids::GEO_RAW_L5;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        const MIN: usize = 82;
+impl DecodeFields for GeoRawL5Block {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        const MIN: usize = 50;
         if data.len() < MIN {
             return Err(SbfError::ParseError("GEORawL5 too short".into()));
         }
-        let mut nav_bits = [0u8; 64];
-        nav_bits.copy_from_slice(&data[18..82]);
+        let mut nav_bits = [0u8; 32];
+        nav_bits.copy_from_slice(&data[18..50]);
         Ok(Self {
             tow_ms: header.tow_ms,
             wnc: header.wnc,
@@ -68,6 +66,7 @@ impl SbfBlockParse for GeoRawL5Block {
 
 /// BDSRawB1C (4218) — BeiDou B1C navigation frame.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsRawB1cBlock {
     tow_ms: u32,
     wnc: u16,
@@ -78,6 +77,7 @@ pub struct BdsRawB1cBlock {
     pub reserved: u8,
     pub rx_channel: u8,
     /// `57` × `u32` = 228 bytes.
+    #[cfg_attr(feature = "serde", serde(with = "crate::array_serde"))]
     pub nav_bits: [u8; 228],
 }
 
@@ -93,10 +93,8 @@ impl BdsRawB1cBlock {
     }
 }
 
-impl SbfBlockParse for BdsRawB1cBlock {
-    const BLOCK_ID: u16 = block_ids::BDS_RAW_B1C;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsRawB1cBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 246;
         if data.len() < MIN {
             return Err(SbfError::ParseError("BDSRawB1C too short".into()));
@@ -119,6 +117,7 @@ impl SbfBlockParse for BdsRawB1cBlock {
 
 /// BDSRawB2a (4219) — BeiDou B2a navigation frame.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsRawB2aBlock {
     tow_ms: u32,
     wnc: u16,
@@ -129,6 +128,7 @@ pub struct BdsRawB2aBlock {
     pub reserved: u8,
     pub rx_channel: u8,
     /// `18` × `u32` = 72 bytes.
+    #[cfg_attr(feature = "serde", serde(with = "crate::array_serde"))]
     pub nav_bits: [u8; 72],
 }
 
@@ -147,10 +147,8 @@ impl BdsRawB2aBlock {
     }
 }
 
-impl SbfBlockParse for BdsRawB2aBlock {
-    const BLOCK_ID: u16 = block_ids::BDS_RAW_B2A;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsRawB2aBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 90;
         if data.len() < MIN {
             return Err(SbfError::ParseError("BDSRawB2a too short".into()));
@@ -173,6 +171,7 @@ impl SbfBlockParse for BdsRawB2aBlock {
 
 /// BDSRawB2b (4242) — BeiDou B2b navigation frame.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsRawB2bBlock {
     tow_ms: u32,
     wnc: u16,
@@ -183,6 +182,7 @@ pub struct BdsRawB2bBlock {
     pub reserved2: u8,
     pub rx_channel: u8,
     /// `31` × `u32` = 124 bytes.
+    #[cfg_attr(feature = "serde", serde(with = "crate::array_serde"))]
     pub nav_bits: [u8; 124],
 }
 
@@ -201,10 +201,8 @@ impl BdsRawB2bBlock {
     }
 }
 
-impl SbfBlockParse for BdsRawB2bBlock {
-    const BLOCK_ID: u16 = block_ids::BDS_RAW_B2B;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsRawB2bBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 142;
         if data.len() < MIN {
             return Err(SbfError::ParseError("BDSRawB2b too short".into()));
@@ -227,6 +225,7 @@ impl SbfBlockParse for BdsRawB2bBlock {
 
 /// IRNSSRaw / NAVICRaw (4093) — NavIC/IRNSS subframe.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IrnssRawBlock {
     tow_ms: u32,
     wnc: u16,
@@ -237,6 +236,7 @@ pub struct IrnssRawBlock {
     pub reserved: u8,
     pub rx_channel: u8,
     /// `10` × `u32` = 40 bytes.
+    #[cfg_attr(feature = "serde", serde(with = "crate::array_serde"))]
     pub nav_bits: [u8; 40],
 }
 
@@ -255,10 +255,8 @@ impl IrnssRawBlock {
     }
 }
 
-impl SbfBlockParse for IrnssRawBlock {
-    const BLOCK_ID: u16 = block_ids::NAVIC_RAW;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for IrnssRawBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 58;
         if data.len() < MIN {
             return Err(SbfError::ParseError("IRNSSRaw too short".into()));
@@ -283,6 +281,7 @@ impl SbfBlockParse for IrnssRawBlock {
 
 /// PosLocal (4052) — position in a local datum.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PosLocalBlock {
     tow_ms: u32,
     wnc: u16,
@@ -306,10 +305,8 @@ impl PosLocalBlock {
     }
 }
 
-impl SbfBlockParse for PosLocalBlock {
-    const BLOCK_ID: u16 = block_ids::POS_LOCAL;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for PosLocalBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 42;
         if data.len() < MIN {
             return Err(SbfError::ParseError("PosLocal too short".into()));
@@ -329,6 +326,7 @@ impl SbfBlockParse for PosLocalBlock {
 
 /// PosProjected (4094) — plane grid coordinates.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PosProjectedBlock {
     tow_ms: u32,
     wnc: u16,
@@ -352,10 +350,8 @@ impl PosProjectedBlock {
     }
 }
 
-impl SbfBlockParse for PosProjectedBlock {
-    const BLOCK_ID: u16 = block_ids::POS_PROJECTED;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for PosProjectedBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 42;
         if data.len() < MIN {
             return Err(SbfError::ParseError("PosProjected too short".into()));
@@ -377,6 +373,7 @@ impl SbfBlockParse for PosProjectedBlock {
 
 /// BDSNav (4081) — BeiDou ephemeris and clock (`cmpEph`).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsNavBlock {
     tow_ms: u32,
     wnc: u16,
@@ -430,10 +427,8 @@ impl BdsNavBlock {
     }
 }
 
-impl SbfBlockParse for BdsNavBlock {
-    const BLOCK_ID: u16 = block_ids::BDS_NAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsNavBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 138 {
             return Err(SbfError::ParseError("BDSNav too short".into()));
         }
@@ -476,6 +471,7 @@ impl SbfBlockParse for BdsNavBlock {
 
 /// QZSNav (4095) — QZSS ephemeris and clock (same binary layout as [`GpsNavBlock`] / `GPSNav`).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QzsNavBlock(pub GpsNavBlock);
 
 impl std::ops::Deref for QzsNavBlock {
@@ -486,16 +482,15 @@ impl std::ops::Deref for QzsNavBlock {
     }
 }
 
-impl SbfBlockParse for QzsNavBlock {
-    const BLOCK_ID: u16 = block_ids::QZS_NAV;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        Ok(QzsNavBlock(GpsNavBlock::parse(header, data)?))
+impl DecodeFields for QzsNavBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        Ok(QzsNavBlock(GpsNavBlock::decode_fields(header, data)?))
     }
 }
 
 /// BDSAlm (4119) — BeiDou almanac.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsAlmBlock {
     tow_ms: u32,
     wnc: u16,
@@ -526,10 +521,8 @@ impl BdsAlmBlock {
     }
 }
 
-impl SbfBlockParse for BdsAlmBlock {
-    const BLOCK_ID: u16 = block_ids::BDS_ALM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsAlmBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 56;
         if data.len() < MIN {
             return Err(SbfError::ParseError("BDSAlm too short".into()));
@@ -556,6 +549,7 @@ impl SbfBlockParse for BdsAlmBlock {
 
 /// QZSAlm (4116) — QZSS almanac.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QzsAlmBlock {
     tow_ms: u32,
     wnc: u16,
@@ -587,10 +581,8 @@ impl QzsAlmBlock {
     }
 }
 
-impl SbfBlockParse for QzsAlmBlock {
-    const BLOCK_ID: u16 = block_ids::QZS_ALM;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for QzsAlmBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 58;
         if data.len() < MIN {
             return Err(SbfError::ParseError("QZSAlm too short".into()));
@@ -619,6 +611,7 @@ impl SbfBlockParse for QzsAlmBlock {
 
 /// BDSCNav2 (4252) — BeiDou B-CNAV2 ephemeris from the B2a signal.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsCNav2Block {
     tow_ms: u32,
     wnc: u16,
@@ -686,10 +679,8 @@ impl BdsCNav2Block {
     }
 }
 
-impl SbfBlockParse for BdsCNav2Block {
-    const BLOCK_ID: u16 = block_ids::BDS_CNAV2;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsCNav2Block {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 158;
         if data.len() < MIN {
             return Err(SbfError::ParseError("BDSCNav2 too short".into()));
@@ -738,6 +729,7 @@ impl SbfBlockParse for BdsCNav2Block {
 
 /// BDSCNav3 (4253) — BeiDou B-CNAV3 ephemeris from the B2b_I signal.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsCNav3Block {
     tow_ms: u32,
     wnc: u16,
@@ -796,10 +788,8 @@ impl BdsCNav3Block {
     }
 }
 
-impl SbfBlockParse for BdsCNav3Block {
-    const BLOCK_ID: u16 = block_ids::BDS_CNAV3;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsCNav3Block {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         const MIN: usize = 150;
         if data.len() < MIN {
             return Err(SbfError::ParseError("BDSCNav3 too short".into()));
@@ -845,6 +835,7 @@ impl SbfBlockParse for BdsCNav3Block {
 
 /// BDSUtc (4121) — BDT-UTC parameters (`cmpUtc`).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BdsUtcBlock {
     tow_ms: u32,
     wnc: u16,
@@ -875,10 +866,8 @@ impl BdsUtcBlock {
     }
 }
 
-impl SbfBlockParse for BdsUtcBlock {
-    const BLOCK_ID: u16 = block_ids::BDS_UTC;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for BdsUtcBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 30 {
             return Err(SbfError::ParseError("BDSUtc too short".into()));
         }
@@ -899,6 +888,8 @@ impl SbfBlockParse for BdsUtcBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_ids;
+    use crate::SbfBlockParse;
 
     #[test]
     fn pos_local_roundtrip_minimal() {

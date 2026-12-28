@@ -3,61 +3,45 @@
 [![crates.io](https://img.shields.io/crates/v/sbf-tools.svg)](https://crates.io/crates/sbf-tools)
 [![docs.rs](https://docs.rs/sbf-tools/badge.svg)](https://docs.rs/sbf-tools)
 
-Rust parser for Septentrio Binary Format.
+`sbf-tools` is a parse-only Rust library for Septentrio Binary Format (SBF)
+recordings and live receiver streams. CRC checking is enabled by default.
+It supports typed decoding, borrowed frames and stateful GNSS measurements.
 
-`sbf-tools` reads SBF files and streams, decodes supported blocks into Rust types, and
-preserves unknown block payloads as raw bytes.
-
-## Scope
-
-- Reads SBF blocks from any `Read` source.
-- Parses measurement, PVT, attitude, timing, navigation, SBAS, INS, status, and mosaic-era
-  support blocks.
-- Decodes `MeasEpoch` observables and matches them to `MeasExtra` channels.
-- Includes a stateful `Meas3Decoder` built from Septentrio's `sbf2asc` sources in RxTools.
-- Keeps unknown block payloads as raw bytes.
-- Parse-only. This crate does not write SBF.
-- `SbfBlock` is `#[non_exhaustive]`: new block variants may appear in any minor release. If you
-  `match` on `SbfBlock` outside this crate, include a wildcard arm so your code keeps compiling
-  as support expands.
-
-The `serde` feature currently adds derives for the shared value types in `types.rs`. It does not
-cover every block struct yet.
+[Supported blocks](#supported-blocks) | [Migration guide and release notes](https://github.com/Burrdi/sbf-tools/blob/main/CHANGELOG.md)
 
 ## Installation
 
-The Cargo package is `sbf-tools`, and the Rust crate name is `sbf_tools`:
-
 ```toml
 [dependencies]
-sbf_tools = { package = "sbf-tools", version = "0.5.0" }
+sbf-tools = "0.6"
 ```
 
-With the optional `serde` feature:
+The minimum supported Rust version is 1.88. Import the crate as `sbf_tools`.
+Optional features can be combined.
 
-```toml
-[dependencies]
-sbf_tools = { package = "sbf-tools", version = "0.5.0", features = ["serde"] }
-```
+| Feature | What it enables |
+|---|---|
+| `serde` | Serialize and deserialize owned blocks, headers, shared types, observation results and reader statistics. |
+| `parallel` | Decode in-memory recordings with Rayon and deliver results to a callback in wire order. |
 
-## Migrating from 0.4.x
+The default build has no worker pool. On x86-64 the CRC implementation
+selects PCLMULQDQ and SSSE3 at runtime on supported CPUs. Short inputs and
+other platforms use portable Rust. Both paths implement the same SBF checksum.
 
-- With CRC validation enabled (the default), `SbfReader` now returns
-  `SbfError::ParseError` when a known block passes CRC but fails decoding.
-  The reader has consumed that block. Code using `block?` will stop at the error;
-  see [Reader API](#reader-api) to continue with the next block.
-- `MeasEpochBlock::num_satellites()` now counts distinct satellite IDs. Use
-  `num_measurements()` for the previous signal count or `n1` for the wire count of Type1 records.
-- For Type2 measurements, `doppler_raw()` now returns `i32::MIN` instead of `0`.
-  Use `doppler_hz_opt()` for reconstructed Doppler or `raw()` for the original offsets.
-- Scrambled `MeasEpoch` blocks have an empty `measurements` list. Check `is_scrambled()`
-  and use `scrambled_data()` to access the original bytes after the sync marker.
+## Choosing a reader
 
-See the [changelog](https://github.com/Burrdi/sbf-tools/blob/main/CHANGELOG.md) for other fixes.
+| Input and task | API |
+|---|---|
+| File or serial port, decode every block | `SbfReader::new(source)` |
+| File or serial port, filter by ID first | `SbfReader::read_frame()` |
+| Byte slice containing a recording | `SbfSliceReader::new(bytes)` |
+| One aligned frame, check CRC | `SbfFrame::parse(bytes)` |
+| One aligned block, already checked | `SbfBlock::parse(bytes)` |
+| In-memory recording, independent block decoding | `decode_parallel(bytes, callback)` |
 
 ## Quick start
 
-```rust
+```rust,no_run
 use std::fs::File;
 
 use sbf_tools::{SbfBlock, SbfReader};
@@ -97,7 +81,7 @@ and non-blocking input. `SbfReadExt::sbf_blocks()` constructs a reader from any 
 The quick start stops at the first returned error. To skip a known block that failed
 decoding and continue reading a file, handle `ParseError` separately:
 
-```rust
+```rust,no_run
 use std::fs::File;
 
 use sbf_tools::{SbfError, SbfReadExt};
@@ -124,213 +108,93 @@ For an in-memory buffer starting at a sync marker, `SbfBlock::parse(data)` retur
 first block and its length in bytes. Pass `&data[consumed..]` to parse the next block.
 This lower-level API does not check the CRC or scan for sync.
 
+### Borrowed frames
+
+Use the original frame for lossless storage. `bytes()` includes sync, CRC,
+revision, unknown fields and any padding. `payload()` starts after the
+eight-byte header. `decode()` creates an owned block without recomputing the CRC.
+
+```rust
+use sbf_tools::{block_ids, SbfResult, SbfSliceReader};
+
+fn inspect(data: &[u8]) -> SbfResult<()> {
+    for frame in SbfSliceReader::new(data) {
+        let frame = frame?;
+        match frame.header().block_id {
+            block_ids::PVT_GEODETIC => println!("{:?}", frame.decode()?),
+            block_ids::BB_SAMPLES => {
+                if let Some(view) = frame.bb_samples()? {
+                    println!("{} baseband samples", view.words.len());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
+
+Use `frame.decode_as::<PvtGeodeticBlock>()?` to decode only positions.
+It returns `Some(position)` for a matching frame and `None` for other IDs.
+A malformed matching payload returns a parse error. For callers that already
+have a header, `SbfBlockParse::parse` takes a slice starting at the CRC and
+bounds the built-in parser to `header.length` including the two sync bytes.
+
+A stream frame borrows the read-ahead buffer until the next mutable operation.
+A slice frame borrows the input and may outlive the iterator. `read_frame()`
+counts complete frames. A later decoding error belongs to the caller. The
+owned iterator counts successfully decoded blocks and records typed failures.
+
+With the `parallel` feature, `decode_parallel` checks CRC and decodes owned
+blocks in bounded batches. The callback runs on the calling thread in stream
+order. Keep the Meas3 decoder in the callback so that reference history stays
+ordered. The function returns `ReaderStats`. Parallel decoding needs extra
+memory and can cost more than sequential decoding on small records.
+
+```rust
+use sbf_tools::decode_parallel;
+
+fn inspect(data: &[u8]) {
+    let stats = decode_parallel(data, |result| {
+        if let Err(error) = result {
+            eprintln!("{error}");
+        }
+    });
+    println!("{} blocks decoded", stats.blocks_parsed);
+}
+```
+
 ## Examples
 
-Run these from the repository root, replacing `data.sbf` with your recording.
-
-Count blocks in an SBF file:
-
-```bash
-cargo run --example read_blocks -- data.sbf
-```
-
-Decode `MeasEpoch` observations with matching `MeasExtra` data:
+Run from the repository root with your own recording. The first example
+counts frames by ID and reports CRC and framing statistics. The measurement
+examples decode only their input block types.
 
 ```bash
-cargo run --example decode_meas_epoch -- data.sbf
+cargo run --release --example read_blocks -- data.sbf
+cargo run --release --example decode_meas_epoch -- data.sbf
+cargo run --release --example decode_meas3 -- data.sbf
 ```
 
-Decode `Meas3` epochs:
+## Positions and navigation
 
-```bash
-cargo run --example decode_meas3 -- data.sbf
-```
+Use `mode()` and `error()` together or call `has_fix()` on a PVT solution.
+`is_2d_fix()` and `is_3d_fix()` also check the mode's height flag. The raw
+mode includes separate flags for static initialization and assumed height.
+Integrated GNSS/INS blocks have their own mode codes. When a separate GNSS
+solution is present, `gnss_mode()` decodes it independently.
 
-## Supported blocks
+Optional physical values return `None` for the SBF do-not-use marker,
+non-finite input or overflow. Standard deviations also require a nonnegative
+variance. The receiver's raw fields remain available through the original
+frame. In navigation messages, orbital angles and their rates use semi-circles
+and semi-circles per second. Angular harmonic corrections use radians.
+Check field documentation before converting units.
 
-The list below is the block surface that this crate parses. For some blocks, the payload is
-fully decoded into fields; for a few support blocks, the crate keeps a named raw payload because
-the public Septentrio reference guide does not publish the internal layout.
-
-### Measurement blocks
-
-| Block ID | Name | Notes |
-|----------|------|-------|
-| 4027 | `MeasEpoch` | Code, carrier, Doppler, CN0, lock time |
-| 4000 | `MeasExtra` | Extra measurement data, variances, multipath, smoothing |
-| 4046 | `IQCorr` | Post-correlation I/Q values |
-| 4109 | `Meas3Ranges` | Packed Meas3 code, carrier, CN0 block |
-| 4110 | `Meas3CN0HiRes` | Fractional CN0 companion block |
-| 4111 | `Meas3Doppler` | Doppler companion block |
-| 4112 | `Meas3PP` | Post-processing companion block |
-| 4113 | `Meas3MP` | Multipath companion block |
-| 5922 | `EndOfMeas` | End of measurement epoch marker |
-
-### Position, PVT, and correction blocks
-
-| Block ID | Name | Notes |
-|----------|------|-------|
-| 4007 | `PVTGeodetic` | Latitude, longitude, height, velocity, fix mode |
-| 4006 | `PVTCartesian` | ECEF position and velocity |
-| 4001 | `DOP` | Parsed together with legacy `5909` |
-| 5909 | `DOP` | Legacy DOP block |
-| 4052 | `PosLocal` | Local datum coordinates |
-| 4094 | `PosProjected` | Projected grid coordinates |
-| 4044 | `PosCart` | Cartesian position with base vector terms |
-| 4008 | `PVTSatCartesian` | Per-satellite ECEF position and velocity |
-| 4009 | `PVTResiduals_v2` | Per-signal residuals |
-| 4011 | `RAIMStatistics_v2` | RAIM integrity and test statistics |
-| 4043 | `BaseVectorCart` | Relative vector in ECEF |
-| 4028 | `BaseVectorGeod` | Relative vector in ENU/geodetic form |
-| 5905 | `PosCovCartesian` | Position covariance in ECEF |
-| 5906 | `PosCovGeodetic` | Position covariance in geodetic frame |
-| 5907 | `VelCovCartesian` | Velocity covariance in ECEF |
-| 5908 | `VelCovGeodetic` | Velocity covariance in geodetic frame |
-| 5935 | `GEOCorrections` | GEO correction summary |
-| 5919 | `DiffCorrIn` | Incoming RTCM/CMR/SPARTN correction payload |
-| 5949 | `BaseStation` | Base station ECEF coordinates |
-| 4049 | `RTCMDatum` | Source/target CRS names and quality flags |
-| 4076 | `PVTSupport` | Public part only |
-| 4079 | `PVTSupportA` | Named raw payload wrapper |
-| 5921 | `EndOfPVT` | End of PVT epoch marker |
-
-### Attitude and event blocks
-
-| Block ID | Name | Notes |
-|----------|------|-------|
-| 5938 | `AttEuler` | Heading, pitch, roll |
-| 5939 | `AttCovEuler` | Attitude covariance |
-| 5942 | `AuxAntPositions` | Auxiliary antenna offsets |
-| 5943 | `EndOfAtt` | End of attitude epoch marker |
-| 5914 | `ReceiverTime` | UTC date/time and sync level |
-| 5911 | `xPPSOffset` | PPS offset and sync age |
-| 5924 | `ExtEvent` | Event timing and receiver clock bias |
-| 4037 | `ExtEventPVTCartesian` | Event-time PVT in ECEF |
-| 4038 | `ExtEventPVTGeodetic` | Event-time PVT in geodetic form |
-| 4217 | `ExtEventBaseVectGeod` | Event-time ENU base vectors |
-| 4237 | `ExtEventAttEuler` | Event-time attitude |
-
-### Status, receiver, and miscellaneous blocks
-
-| Block ID | Name | Notes |
-|----------|------|-------|
-| 4014 | `ReceiverStatus` | CPU load, receiver state, AGC data |
-| 5912 | `TrackingStatus` | Parsed with the same layout as `ChannelStatus` |
-| 4013 | `ChannelStatus` | Channel allocation and tracking state |
-| 4012 | `SatVisibility` | Azimuth and elevation |
-| 4090 | `InputLink` | Input link counters |
-| 4091 | `OutputLink` | Output link counters |
-| 4058 | `IPStatus` | MAC, IP, gateway, netmask |
-| 4082 | `QualityInd` | Receiver quality indicators |
-| 4105 | `DynDNSStatus` | DynDNS registration state |
-| 4059 | `DiskStatus` | Disk usage, flags, disk errors |
-| 4092 | `RFStatus` | Interference and spoofing flags |
-| 4053 | `NTRIPClientStatus` | Client sessions |
-| 4122 | `NTRIPServerStatus` | Server sessions |
-| 4201 | `LBandTrackerStatus` | L-band tracker state |
-| 4204 | `LBandBeams` | L-band beam names, longitude, frequency |
-| 4238 | `P2PPStatus` | Point-to-point session state |
-| 4243 | `CosmosStatus` | Cosmos service status |
-| 5902 | `ReceiverSetup` | Station metadata and RINEX header data |
-| 4103 | `RxMessage` | Receiver activity log message |
-| 4015 | `Commands` | Raw command payload |
-| 5936 | `Comment` | Observer comment string |
-| 4040 | `BBSamples` | Complex baseband samples |
-| 4075 | `ASCIIIn` | Received ASCII line |
-| 4097 | `EncapsulatedOutput` | Embedded RTCM/CMR/NMEA/ASCII output |
-| 4106 | `GISAction` | PinPoint GIS action |
-| 4107 | `GISStatus` | PinPoint GIS database status |
-| 4211 | `FugroDDS` | Kept as `KnownOpaque` |
-
-### Navigation blocks
-
-| Block ID | Name | Notes |
-|----------|------|-------|
-| 5891 | `GPSNav` | GPS ephemeris |
-| 5892 | `GPSAlm` | GPS almanac |
-| 5893 | `GPSIon` | GPS ionosphere |
-| 5894 | `GPSUtc` | GPS-UTC |
-| 4042 | `GPSCNav` | GPS CNAV ephemeris |
-| 4017 | `GPSRawCA` | Raw GPS C/A subframe |
-| 4018 | `GPSRawL2C` | Raw GPS L2C frame |
-| 4019 | `GPSRawL5` | Raw GPS L5 frame |
-| 4002 | `GALNav` | Galileo ephemeris |
-| 4003 | `GALAlm` | Galileo almanac |
-| 4030 | `GALIon` | Galileo ionosphere |
-| 4031 | `GALUtc` | Galileo UTC parameters |
-| 4032 | `GALGstGps` | Galileo GST-GPS relationship |
-| 4245 | `GALAuthStatus` | Galileo OSNMA authentication status |
-| 4034 | `GALSARRLM` | Galileo SAR return-link message |
-| 4022 | `GALRawFNAV` | Raw Galileo F/NAV |
-| 4023 | `GALRawINAV` | Raw Galileo I/NAV |
-| 4024 | `GALRawCNAV` | Raw Galileo CNAV |
-| 4004 | `GLONav` | GLONASS ephemeris |
-| 4005 | `GLOAlm` | GLONASS almanac |
-| 4036 | `GLOTime` | GLONASS time parameters |
-| 4026 | `GLORawCA` | Raw GLONASS CA string |
-| 4081 | `BDSNav` | BeiDou ephemeris |
-| 4119 | `BDSAlm` | BeiDou almanac |
-| 4120 | `BDSIon` | BeiDou ionosphere |
-| 4121 | `BDSUtc` | BeiDou UTC parameters |
-| 4251 | `BDSCNav1` | BeiDou B-CNAV1 |
-| 4252 | `BDSCNav2` | BeiDou B-CNAV2 |
-| 4253 | `BDSCNav3` | BeiDou B-CNAV3 |
-| 4218 | `BDSRawB1C` | Raw BeiDou B1C |
-| 4219 | `BDSRawB2a` | Raw BeiDou B2a |
-| 4242 | `BDSRawB2b` | Raw BeiDou B2b |
-| 4047 | `CMPRaw` | Raw BeiDou nav bits |
-| 4095 | `QZSNav` | QZSS ephemeris |
-| 4116 | `QZSAlm` | QZSS almanac |
-| 4066 | `QZSRawL1CA` | Raw QZSS L1 C/A |
-| 4067 | `QZSRawL2C` | Raw QZSS L2C |
-| 4068 | `QZSRawL5` | Raw QZSS L5 |
-| 4093 | `NAVICRaw` | Raw NavIC/IRNSS |
-| 4020 | `GEORawL1` | Raw SBAS L1 |
-| 4021 | `GEORawL5` | Raw SBAS L5 |
-| 5933 | `GEOIonoDelay` | SBAS MT26 ionospheric delay |
-
-### SBAS blocks
-
-| Block ID | Name | Notes |
-|----------|------|-------|
-| 5925 | `GEOMT00` | SBAS MT00 |
-| 5926 | `GEOPRNMask` | SBAS MT01 |
-| 5927 | `GEOFastCorr` | SBAS fast corrections |
-| 5929 | `GEOFastCorrDegr` | SBAS fast correction degradation |
-| 5930 | `GEODegrFactors` | SBAS degradation factors |
-| 5917 | `GEOServiceLevel` | SBAS service message |
-| 5896 | `GEONav` | SBAS navigation |
-| 5928 | `GEOIntegrity` | SBAS integrity |
-| 5897 | `GEOAlm` | SBAS almanac |
-| 5918 | `GEONetworkTime` | SBAS network time |
-| 5931 | `GEOIGPMask` | SBAS ionospheric grid mask |
-| 5932 | `GEOLongTermCorr` | SBAS long-term corrections |
-| 5934 | `GEOClockEphCovMatrix` | SBAS covariance matrix |
-
-### INS and external sensor blocks
-
-| Block ID | Name | Notes |
-|----------|------|-------|
-| 4060 | `IntPVCart` | INS/GNSS position and velocity in ECEF |
-| 4061 | `IntPVGeod` | INS/GNSS position and velocity in geodetic form |
-| 4062 | `IntPosCovCart` | INS position covariance in ECEF |
-| 4063 | `IntVelCovCart` | INS velocity covariance in ECEF |
-| 4064 | `IntPosCovGeod` | INS position covariance in geodetic frame |
-| 4065 | `IntVelCovGeod` | INS velocity covariance in geodetic frame |
-| 4072 | `IntAttCovEuler` | INS attitude covariance |
-| 4045 | `IntPVAAGeod` | INS position, velocity, acceleration, attitude |
-| 4070 | `IntAttEuler` | INS attitude |
-| 4050 | `ExtSensorMeas` | External sensor measurements |
-| 4056 | `ExtSensorStatus` | External sensor status |
-| 4057 | `ExtSensorSetup` | External sensor configuration |
-
-Anything else falls back to:
-
-- `SbfBlock::KnownOpaque { id, rev, data }` for known but still raw payloads such as `FugroDDS`
-- `SbfBlock::Unknown { id, rev, data }` for anything else
-
-`block_name(id)` and `fallback_name(id)` are there if you need stable naming for IDs you are not
-decoding yet.
+For `ExtSensorMeas`, use `measurement()` to select the sensor's data layout.
+Velocity reports three components and three standard deviations. Sensor
+information carries a raw temperature and sequence number. `raw_data()`
+preserves all 24 bytes for every type, including reserved fields.
 
 ## MeasEpoch observables
 
@@ -367,14 +231,16 @@ Type2 measurements use the parent Type1 pseudorange and Doppler to reconstruct a
 observations. Carrier phase uses each signal's own pseudorange and wavelength. The optional
 accessors return `None` for do-not-use values or missing inputs.
 
-GLONASS FDMA signals use the parent Type1 frequency number (supported slots −7 through +6).
-If the slot is unavailable or unsupported, frequency-dependent values are unavailable, but
+GLONASS FDMA signals use the parent Type1 frequency number (supported channels −7 through +6).
+If the channel is unavailable or unsupported, frequency-dependent values are unavailable, but
 the raw fields, valid pseudoranges and absolute Type1 Doppler remain accessible.
 
-`MeasExtra` is a same-epoch companion, not a replacement for `MeasEpoch`. Use
-`MeasEpochBlock::matching_extra_channel()` to match it by timestamp, antenna, receiver channel,
-and signal number. Missing week or time-of-week values never match. Use `num_channels()`
-for the decoded channel count; the wire field `n` wraps at 256.
+Use `epoch.measurements_with_extra(Some(&extra))` to match all observations
+in one pass by week, time, antenna, receiver channel and signal. The iterator
+keeps measurement order and selects the first duplicate. For one observation,
+`matching_extra_channel()` performs a direct search. Missing week or time
+values never match. `MeasExtraBlock::num_channels()` gives the decoded count
+even when the byte-sized field `n` wraps.
 
 ## Meas3
 
@@ -400,13 +266,23 @@ fn print_epoch(decoder: &mut Meas3Decoder, blocks: &Meas3BlockSet) -> Result<(),
 The public mosaic reference guide does not publish the packed `Meas3` payload layout. The decoder
 in this crate follows the C implementation shipped with Septentrio RxTools.
 
-Some practical points:
+For streaming, use `Meas3EpochAssembler::push(block)` and process each returned
+set. The assembler accepts companions in any order within a time stamp,
+groups by week, time and antenna, and flushes on a time change or `EndOfMeas`.
+Call `finish()` at EOF. A repeated companion replaces the previous one.
+Missing ranges produce a decoder error.
 
-- A `Meas3` epoch is keyed by TOW, WNc, and antenna.
-- `Meas3Ranges` is required. The other Meas3 blocks are companions.
-- Delta epochs depend on an earlier reference epoch.
-- If a delta epoch arrives before its reference epoch, decoding fails for that epoch.
-- Scrambled Meas3 payloads are not supported.
+`decode_reusing(&set)` lends an epoch from the decoder and reuses its buffers.
+`decode_block_set(&set)` returns an independently owned epoch. Both need the
+reference epoch for the same antenna and interval. A recording may begin
+with deltas. Report those errors and continue to the next reference.
+Call `reset()` when changing receivers or seeking to an unrelated recording.
+Scrambled payloads remain available as bytes.
+
+A valid measurement record can have missing observables. When a carrier
+is unknown, `carrier_phase_cycles()` and dependent Doppler values return
+`None`. A delta also needs the relevant reference phases and matching
+FDMA channel. Independent code and C/N0 values remain available.
 
 ## Block parsing notes
 
@@ -421,7 +297,7 @@ Some practical points:
   `ReceiverStatus`, `DynDNSStatus`, and `DiskStatus` expose revision-specific fields when the
   data is present.
 - When the receiver uses a documented do-not-use value, accessors return `None` instead of the raw
-  sentinel where that makes sense. For `NrSV`, `255` means unavailable; `num_satellites_opt()`
+  sentinel where that makes sense. For `NrSV`, `255` means unavailable. `num_satellites_opt()`
   returns `None`, `num_satellites_raw()` returns the wire value, and `num_satellites()` returns `0`
   for unavailable so it is safe for counts and UI display.
 - In `DopBlock`, the SBF `DOP` table uses `0` for unavailable `NrSV` and `PDOP`/`TDOP`/`HDOP`/`VDOP`.
@@ -432,11 +308,10 @@ Some practical points:
   documented sentinels such as CN0 `255`, Doppler `-2147483648`, lock time DNU values, and tracking
   variance `65535`.
 - `ChannelStatus` uses `azimuth_deg_opt()` and `elevation_deg_opt()` for unavailable azimuth `511`
-  and elevation `-128`; the numeric helpers return `0.0` for those unavailable fields.
+  and elevation `-128`. The numeric helpers return `0.0` for those unavailable fields.
 - Some blocks are public in name but not in field layout. `PVTSupportA` is kept as a named raw
   payload wrapper for that reason.
-- `block_name(id)` returns the main name table, and `fallback_name(id)` covers additional
-  catalogued IDs that may not yet have a typed block.
+- `fallback_name(id)` is a compatibility alias for `block_name(id)`.
 
 ## Raw vs scaled values
 
@@ -487,49 +362,306 @@ but these are the ones you will run into most often:
 The main thing to keep in mind is that there is no single global scaling rule for SBF. Use the
 block-specific accessor if it exists.
 
-## Configuration options
+## Recovery and buffering
 
-The reader surface is intentionally small:
+The default stream buffer is 64 KiB. `SbfReader::with_capacity` changes the
+initial size. A smaller buffer grows to hold a frame when necessary.
 
-```rust
-use std::fs::File;
+| Condition | Default stream behavior |
+|---|---|
+| Invalid length or bad CRC | Count the error and resume scanning after the failed sync byte. |
+| Valid CRC, payload fails typed parsing | Consume that frame and report the error. Continue with the next block. |
+| Short read or interrupted read | Keep buffered bytes and retry. |
+| Non-blocking source has no data | `read_block()` and `read_frame()` return `WouldBlock`. Retry when data is available. |
+| EOF after a sync pair and an incomplete frame | Return `IncompleteBlock`. The iterator reports it once. Explicit reads can resume when more data arrives. |
+| Clean EOF | Return `Ok(None)`. |
 
-use sbf_tools::{SbfError, SbfReader};
+With `validate_crc(false)`, a failed typed parse causes the owned reader
+to rescan from the next byte. Only use this setting on trusted data.
+`stats()` reports bytes, blocks and errors. `reset_stats()` clears counters
+without discarding buffered input.
 
-fn main() -> Result<(), SbfError> {
-    let file = File::open("data.sbf")?;
-    let mut reader = SbfReader::with_capacity(file, 128 * 1024).validate_crc(false);
-    while let Some(block) = reader.read_block()? {
-        println!("{}", block.name());
-    }
-    println!("{:?}", reader.stats());
-    reader.reset_stats();
-    Ok(())
-}
-```
+## Supported blocks
 
-What those options mean in practice:
+`sbf-tools` recognizes **229 block IDs** across **290 ID and revision
+combinations**, including legacy receivers. Look up a name with
+`block_name(id)` or inspect `BLOCK_CATALOG` for revision and decoding details.
+Several generations share a block name, so use the wire ID to identify the layout.
+Include a wildcard when matching `SbfBlock` variants.
 
-- `SbfReader::new(reader)` uses the default buffer sizing.
-- `SbfReader::with_capacity(reader, capacity)` lets you start with a larger buffer if you are
-  working with large or bursty inputs.
-- `.validate_crc(false)` skips CRC checks. That can be useful for trusted files when you care more
-  about throughput than corruption detection.
-- `read_block()` gives explicit control over each outcome: `Ok(Some(block))` for a parsed block,
-  `Ok(None)` at end of stream, `Err(SbfError::WouldBlock)` when a non-blocking source has no data
-  yet (retry later; blocking sources report end of stream instead), `Err(SbfError::IncompleteBlock)`
-  for a truncated final block, and `Err(SbfError::Io(_))` for other I/O failures.
-  Do not retry a truncated file at EOF: the incomplete block remains buffered.
-- The iterator interface is the simplest option for ordinary file and stream processing.
+| Representation | IDs | What the decoder returns |
+|---|---:|---|
+| Typed | 224 | Structured fields. Navigation words, status bits and receiver-defined arrays may retain their raw values. |
+| Partial | 3 | Known fields and the remaining bytes for `PVTSupport`, `ExtSensorInfo` and `ExtSensorStatus`. |
+| Opaque | 2 | A named time and payload wrapper for `PVTSupportA` and `SbfBlock::KnownOpaque` for `FugroDDS`. |
 
-## Other details worth knowing
+Unknown IDs retain the ID, revision and payload in `SbfBlock::Unknown`.
+For lossless storage, keep `SbfFrame::bytes()`. Owned blocks can omit
+padding, reserved bits and extensions in newer revisions. Scrambled
+measurement payloads remain encoded.
 
-- The crate reads blocks. It does not configure receivers, manage ports, or write SBF back out.
-- Unknown blocks are preserved rather than dropped, so you can still archive or inspect payloads
-  even when the crate does not decode them.
-- The examples in `examples/` are intended as working starting points, not a complete CLI.
-- The Cargo package name is `sbf-tools`; the Rust crate name is `sbf_tools`.
+<details>
+<summary>All block IDs, names, revisions and representations</summary>
+
+| ID | Block | Revisions | Representation |
+|---:|---|---|---|
+| 4000 | MeasExtra | 0..=3 | Typed |
+| 4001 | DOP | 0 | Typed |
+| 4002 | GALNav | 0 | Typed |
+| 4003 | GALAlm | 0 | Typed |
+| 4004 | GLONav | 0..=1 | Typed |
+| 4005 | GLOAlm | 0 | Typed |
+| 4006 | PVTCartesian | 0..=3 | Typed |
+| 4007 | PVTGeodetic | 0..=3 | Typed |
+| 4008 | PVTSatCartesian | 0..=1 | Typed |
+| 4009 | PVTResiduals_v2 | 0..=1 | Typed |
+| 4010 | TURHPCAInfo | 0 | Typed |
+| 4011 | RAIMStatistics_v2 | 0 | Typed |
+| 4012 | SatVisibility | 0..=1 | Typed |
+| 4013 | ChannelStatus | 0 | Typed |
+| 4014 | ReceiverStatus | 0..=1 | Typed |
+| 4015 | Commands | 0 | Typed |
+| 4016 | CorrPeakSample | 0 | Typed |
+| 4017 | GPSRawCA | 0 | Typed |
+| 4018 | GPSRawL2C | 0 | Typed |
+| 4019 | GPSRawL5 | 0 | Typed |
+| 4020 | GEORawL1 | 0 | Typed |
+| 4021 | GEORawL5 | 0 | Typed |
+| 4022 | GALRawFNAV | 0 | Typed |
+| 4023 | GALRawINAV | 0 | Typed |
+| 4024 | GALRawCNAV | 0 | Typed |
+| 4025 | GALRawGNAV | 0 | Typed |
+| 4026 | GLORawCA | 0 | Typed |
+| 4027 | MeasEpoch | 0..=1 | Typed |
+| 4028 | BaseVectorGeod | 0 | Typed |
+| 4029 | GALRawGNAVe | 0 | Typed |
+| 4030 | GALIon | 0 | Typed |
+| 4031 | GALUtc | 0 | Typed |
+| 4032 | GALGstGps | 0 | Typed |
+| 4033 | GALIntegrity | 0 | Typed |
+| 4034 | GALSARRLM | 0 | Typed |
+| 4035 | TURPVTSatCorrections | 0..=1 | Typed |
+| 4036 | GLOTime | 0 | Typed |
+| 4037 | ExtEventPVTCartesian | 0..=3 | Typed |
+| 4038 | ExtEventPVTGeodetic | 0..=3 | Typed |
+| 4039 | SysTimeOffset | 0..=1 | Typed |
+| 4040 | BBSamples | 0 | Typed |
+| 4041 | TURStatus | 0..=2 | Typed |
+| 4042 | GPSCNav | 0 | Typed |
+| 4043 | BaseVectorCart | 0 | Typed |
+| 4044 | PosCart | 0..=1 | Typed |
+| 4045 | IntPVAAGeod | 0 | Typed |
+| 4046 | IQCorr | 0..=1 | Typed |
+| 4047 | CMPRaw | 0 | Typed |
+| 4049 | RTCMDatum | 0 | Typed |
+| 4050 | ExtSensorMeas | 0 | Typed |
+| 4051 | BluetoothStatus | 0 | Typed |
+| 4052 | PosLocal | 0 | Typed |
+| 4053 | NTRIPClientStatus | 0 | Typed |
+| 4054 | WiFiAPStatus | 0 | Typed |
+| 4055 | CellularStatus | 0..=2 | Typed |
+| 4056 | ExtSensorStatus | 0 | Typed |
+| 4057 | ExtSensorSetup | 0..=2 | Typed |
+| 4058 | IPStatus | 0..=1 | Typed |
+| 4059 | DiskStatus | 0..=1 | Typed |
+| 4060 | IntPVCart | 0 | Typed |
+| 4061 | IntPVGeod | 0 | Typed |
+| 4062 | IntPosCovCart | 0 | Typed |
+| 4063 | IntVelCovCart | 0 | Typed |
+| 4064 | IntPosCovGeod | 0 | Typed |
+| 4065 | IntVelCovGeod | 0 | Typed |
+| 4066 | QZSRawL1CA | 0 | Typed |
+| 4067 | QZSRawL2C | 0 | Typed |
+| 4068 | QZSRawL5 | 0 | Typed |
+| 4069 | QZSRawL6 | 0 | Typed |
+| 4070 | IntAttEuler | 0..=1 | Typed |
+| 4072 | IntAttCovEuler | 0 | Typed |
+| 4075 | ASCIIIn | 0 | Typed |
+| 4076 | PVTSupport | 0..=1 | Partial |
+| 4079 | PVTSupportA | 0 | Opaque |
+| 4080 | TURFormat | 0 | Typed |
+| 4081 | BDSNav | 0 | Typed |
+| 4082 | QualityInd | 0 | Typed |
+| 4083 | BatteryStatus | 0..=2 | Typed |
+| 4084 | RxComponents | 0 | Typed |
+| 4085 | UHFStatus | 0 | Typed |
+| 4086 | ISMR | 0 | Typed |
+| 4087 | SQMSamples | 0 | Typed |
+| 4088 | GNSSNavBits | 0 | Typed |
+| 4089 | RIMSHealth | 0 | Typed |
+| 4090 | InputLink | 0 | Typed |
+| 4091 | OutputLink | 0..=1 | Typed |
+| 4092 | RFStatus | 0 | Typed |
+| 4093 | NAVICRaw | 0 | Typed |
+| 4094 | PosProjected | 0 | Typed |
+| 4095 | QZSNav | 0 | Typed |
+| 4096 | WiFiClientStatus | 0..=1 | Typed |
+| 4097 | EncapsulatedOutput | 0 | Typed |
+| 4098 | MeasFullRange | 0..=1 | Typed |
+| 4099 | GNSSSymbols | 0 | Typed |
+| 4100 | CorrValues | 0 | Typed |
+| 4101 | PowerStatus | 0 | Typed |
+| 4102 | LogStatus | 0 | Typed |
+| 4103 | RxMessage | 0 | Typed |
+| 4105 | DynDNSStatus | 0..=2 | Typed |
+| 4106 | GISAction | 0 | Typed |
+| 4107 | GISStatus | 0 | Typed |
+| 4108 | GALNavMonitor | 0 | Typed |
+| 4109 | Meas3Ranges | 0 | Typed |
+| 4110 | Meas3CN0HiRes | 0 | Typed |
+| 4111 | Meas3Doppler | 0 | Typed |
+| 4112 | Meas3PP | 0 | Typed |
+| 4113 | Meas3MP | 0 | Typed |
+| 4115 | SISMeas | 0 | Typed |
+| 4116 | QZSAlm | 0 | Typed |
+| 4119 | BDSAlm | 0 | Typed |
+| 4120 | BDSIon | 0 | Typed |
+| 4121 | BDSUtc | 0 | Typed |
+| 4122 | NTRIPServerStatus | 0 | Typed |
+| 4200 | LBandReceiverStatus | 0 | Typed |
+| 4201 | LBandTrackerStatus | 0..=3 | Typed |
+| 4202 | LBAS1DecoderStatus | 0..=2 | Typed |
+| 4203 | LBAS1Messages | 0 | Typed |
+| 4204 | LBandBeams | 0 | Typed |
+| 4211 | FugroDDS | 0 | Opaque |
+| 4212 | LBandRaw | 0..=1 | Typed |
+| 4214 | FugroStatus | 0..=1 | Typed |
+| 4215 | CalibrationValues | 0 | Typed |
+| 4216 | ExtEventBaseVectCart | 0 | Typed |
+| 4217 | ExtEventBaseVectGeod | 0 | Typed |
+| 4218 | BDSRawB1C | 0 | Typed |
+| 4219 | BDSRawB2a | 0 | Typed |
+| 4220 | MultipathMonitor | 0 | Typed |
+| 4221 | GPSRawL1C | 0 | Typed |
+| 4222 | ExtSensorInfo | 0 | Partial |
+| 4223 | ExtSensorStatus | 0 | Partial |
+| 4224 | IMUSetup | 0..=1 | Typed |
+| 4225 | INSNavCart | 0 | Typed |
+| 4226 | INSNavGeod | 0 | Typed |
+| 4227 | QZSRawL1C | 0 | Typed |
+| 4228 | QZSRawL1S | 0 | Typed |
+| 4229 | ExtEventINSNavCart | 0 | Typed |
+| 4230 | ExtEventINSNavGeod | 0 | Typed |
+| 4231 | OSNMAStatus | 0 | Typed |
+| 4232 | PVTGeodeticAuth | 0..=3 | Typed |
+| 4233 | INAVmonitor | 0 | Typed |
+| 4234 | FOCTURNStatus | 0..=1 | Typed |
+| 4235 | TGVFXStatus | 0 | Typed |
+| 4236 | RawDataIn | 0 | Typed |
+| 4237 | ExtEventAttEuler | 0 | Typed |
+| 4238 | P2PPStatus | 0 | Typed |
+| 4239 | AuthenticationStatus | 0 | Typed |
+| 4240 | Ambiguities | 0 | Typed |
+| 4241 | IMUBias | 0 | Typed |
+| 4242 | BDSRawB2b | 0 | Typed |
+| 4243 | CosmosStatus | 0 | Typed |
+| 4244 | VelSensorSetup | 0 | Typed |
+| 4245 | GALAuthStatus | 0 | Typed |
+| 4246 | QZSRawL5S | 0 | Typed |
+| 4247 | DOPAuth | 0 | Typed |
+| 4248 | LeverArmSupport | 0 | Typed |
+| 4249 | GALNavRCEDMonitor | 0 | Typed |
+| 4251 | BDSCNav1 | 0 | Typed |
+| 4252 | BDSCNav2 | 0 | Typed |
+| 4253 | BDSCNav3 | 0 | Typed |
+| 4254 | NavICLNav | 0 | Typed |
+| 4255 | FugroTimeOffset | 0 | Typed |
+| 4256 | FugroAuthStatus | 0 | Typed |
+| 4257 | OSNMAKey | 0 | Typed |
+| 4258 | GPSCNav2 | 0 | Typed |
+| 4259 | QZSCNav | 0 | Typed |
+| 4260 | QZSCNav2 | 0 | Typed |
+| 4261 | InterfaceStats | 0 | Typed |
+| 4262 | NAVICRawL1 | 0 | Typed |
+| 4267 | IPv6Status | 0 | Typed |
+| 4268 | WiFiAPIPv6Status | 0 | Typed |
+| 4270 | QZSRawL6D | 0 | Typed |
+| 4271 | QZSRawL6E | 0 | Typed |
+| 4272 | NavCart | 0..=1 | Typed |
+| 4273 | XonaRawX1 | 0 | Typed |
+| 4274 | XonaRawX5 | 0 | Typed |
+| 4275 | NavGeod | 0..=1 | Typed |
+| 5891 | GPSNav | 0 | Typed |
+| 5892 | GPSAlm | 0 | Typed |
+| 5893 | GPSIon | 0 | Typed |
+| 5894 | GPSUtc | 0 | Typed |
+| 5895 | GPSRaw | 0 | Typed |
+| 5896 | GEONav | 0 | Typed |
+| 5897 | GEOAlm | 0 | Typed |
+| 5898 | GEORaw | 0 | Typed |
+| 5902 | ReceiverSetup | 0..=4 | Typed |
+| 5903 | PVTCartesian | 0 | Typed |
+| 5904 | PVTGeodetic | 0 | Typed |
+| 5905 | PosCovCartesian | 0 | Typed |
+| 5906 | PosCovGeodetic | 0 | Typed |
+| 5907 | VelCovCartesian | 0 | Typed |
+| 5908 | VelCovGeodetic | 0 | Typed |
+| 5909 | DOP | 0 | Typed |
+| 5910 | PVTResiduals | 0 | Typed |
+| 5911 | xPPSOffset | 0 | Typed |
+| 5912 | TrackingStatus | 0 | Typed |
+| 5913 | ReceiverStatus | 0 | Typed |
+| 5914 | ReceiverTime | 0 | Typed |
+| 5915 | RAIMStatistics | 0 | Typed |
+| 5917 | GEOServiceLevel | 0 | Typed |
+| 5918 | GEONetworkTime | 0 | Typed |
+| 5919 | DiffCorrIn | 0 | Typed |
+| 5921 | EndOfPVT | 0 | Typed |
+| 5922 | EndOfMeas | 0 | Typed |
+| 5924 | ExtEvent | 0..=1 | Typed |
+| 5925 | GEOMT00 | 0 | Typed |
+| 5926 | GEOPRNMask | 0 | Typed |
+| 5927 | GEOFastCorr | 0 | Typed |
+| 5928 | GEOIntegrity | 0 | Typed |
+| 5929 | GEOFastCorrDegr | 0 | Typed |
+| 5930 | GEODegrFactors | 0 | Typed |
+| 5931 | GEOIGPMask | 0 | Typed |
+| 5932 | GEOLongTermCorr | 0 | Typed |
+| 5933 | GEOIonoDelay | 0 | Typed |
+| 5934 | GEOClockEphCovMatrix | 0 | Typed |
+| 5935 | GEOCorrections | 0 | Typed |
+| 5936 | Comment | 0 | Typed |
+| 5938 | AttEuler | 0 | Typed |
+| 5939 | AttCovEuler | 0 | Typed |
+| 5940 | AttQuat | 0 | Typed |
+| 5941 | AttCovQuat | 0 | Typed |
+| 5942 | AuxAntPositions | 0 | Typed |
+| 5943 | EndOfAtt | 0 | Typed |
+| 5944 | GenMeasEpoch | 0 | Typed |
+| 5947 | CNAVRaw | 0 | Typed |
+| 5948 | BaseLink | 0 | Typed |
+| 5949 | BaseStation | 0 | Typed |
+| 5950 | BaseLine | 0 | Typed |
+| 5958 | SBASL5Nav | 0 | Typed |
+| 5959 | SBASL5Alm | 0 | Typed |
+
+</details>
+
+The catalog covers the 226 IDs in Septentrio RxTools `sbf2asc` 3.1.13
+(`sbfdef.h`) plus `PVTSupport`, `PVTSupportA` and `FugroDDS`. Receiver-specific
+fields and units follow the mosaic-X5 firmware 4.15.1 Reference Guide.
+Every listed revision has a structural test for dispatch and layout bounds.
+Numerical checks against receiver recordings cover a subset of the catalog.
+
+### Layout differences
+
+- **PVT mode** uses the low four bits. The cross-receiver definitions in
+  RxTools include fixed PPP (9), wide-lane fixed RTK (11) and Locata (12).
+  These codes are reserved or absent on some receivers. Mode 10 is reported
+  as `PvtMode::Ppp` because the mosaic-X5 guide specifies PPP without
+  guaranteeing an ambiguity state. RxTools labels it float PPP.
+- **ExtSensorMeas (4050)** uses a type-dependent 24-byte union. RxTools
+  assigns type 2 to magnetic field measurements without specifying a member
+  layout. Its bytes are exposed as `ExtSensorMeasurement::MagneticField`.
+- **ExtEventAttEuler (4237)** has a two-byte reserved field in the mosaic-X5
+  4.15.1 guide and a one-byte field in RxTools 3.1.13. Both forms are 44 bytes.
+  The default decoder follows the receiver guide. For data known to use the
+  packed RxTools form, call `ExtEventAttEulerBlock::from_rxtools_frame(&frame)`.
+- **GPSRawCA (4017)** has ten navigation words in the receiver guide and in
+  the tested recordings. The RxTools header provides room for eighteen.
+  The typed accessor exposes the ten documented words. Keep `frame.bytes()`
+  for any additional bytes. Tests exercise 60- and 92-byte frames.
 
 ## License
 
-MIT
+MIT. See [NOTICE](https://github.com/Burrdi/sbf-tools/blob/main/NOTICE) for the Septentrio source attribution.

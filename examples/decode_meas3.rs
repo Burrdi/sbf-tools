@@ -1,93 +1,84 @@
-use std::collections::HashMap;
-use std::env;
-use std::error::Error;
-use std::fs::File;
-
-use sbf_tools::{Meas3BlockSet, Meas3Decoder, SbfBlock, SbfReader};
+//! Print decoded observations, continuing after cold-start delta epochs.
+use sbf_tools::{block_ids, Meas3BlockSet, Meas3Decoder, Meas3EpochAssembler, SbfReader};
+use std::{
+    env,
+    error::Error,
+    fmt,
+    fs::File,
+    io::{self, BufWriter, Write},
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = env::args()
         .nth(1)
         .ok_or("usage: cargo run --example decode_meas3 -- <path-to-file.sbf>")?;
-
-    let file = File::open(&path)?;
-    let reader = SbfReader::new(file);
-
+    let mut assembler = Meas3EpochAssembler::new();
     let mut decoder = Meas3Decoder::new();
-    let mut current_tow: Option<u32> = None;
-    let mut bundles: HashMap<u8, Meas3BlockSet> = HashMap::new();
-
-    for block in reader {
-        let block = block?;
-
-        if let Some((tow_ms, antenna_id)) = meas3_epoch_key(&block) {
-            if current_tow != Some(tow_ms) {
-                flush_bundles(&mut bundles, &mut decoder)?;
-                current_tow = Some(tow_ms);
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "week,tow_ms,antenna,satellite,signal,code_m,phase_cycles,doppler_hz,cn0_dbhz,lock_ms"
+    )?;
+    let mut reader = SbfReader::new(File::open(path)?);
+    while let Some(frame) = reader.read_frame()? {
+        if matches!(
+            frame.header().block_id,
+            block_ids::MEAS3_RANGES..=block_ids::MEAS3_MP | block_ids::END_OF_MEAS
+        ) {
+            for set in assembler.push(frame.decode()?)? {
+                print_set(&mut decoder, set, &mut out)?;
             }
-            bundles.entry(antenna_id).or_default().insert_block(&block);
-            continue;
-        }
-
-        if matches!(block, SbfBlock::EndOfMeas(_)) {
-            flush_bundles(&mut bundles, &mut decoder)?;
-            current_tow = None;
         }
     }
-
-    flush_bundles(&mut bundles, &mut decoder)?;
+    for set in assembler.finish() {
+        print_set(&mut decoder, set, &mut out)?;
+    }
+    out.flush()?;
     Ok(())
 }
 
-fn meas3_epoch_key(block: &SbfBlock) -> Option<(u32, u8)> {
-    match block {
-        SbfBlock::Meas3Ranges(b) => Some((b.tow_ms(), b.antenna_id())),
-        SbfBlock::Meas3Cn0HiRes(b) => Some((b.tow_ms(), b.antenna_id())),
-        SbfBlock::Meas3Doppler(b) => Some((b.tow_ms(), b.antenna_id())),
-        SbfBlock::Meas3Pp(b) => Some((b.tow_ms(), b.antenna_id())),
-        SbfBlock::Meas3Mp(b) => Some((b.tow_ms(), b.antenna_id())),
-        _ => None,
+// Empty CSV fields denote missing measurements. Format directly into the buffer.
+struct Field<T>(Option<T>);
+impl<T: fmt::Display> fmt::Display for Field<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(value) => value.fmt(f),
+            None => Ok(()),
+        }
     }
 }
 
-fn flush_bundles(
-    bundles: &mut HashMap<u8, Meas3BlockSet>,
+fn print_set(
     decoder: &mut Meas3Decoder,
-) -> Result<(), Box<dyn Error>> {
-    let mut antenna_ids: Vec<u8> = bundles.keys().copied().collect();
-    antenna_ids.sort_unstable();
-
-    for antenna_id in antenna_ids {
-        if let Some(block_set) = bundles.get(&antenna_id) {
-            if block_set.ranges.is_none() {
-                continue;
-            }
-
-            let epoch = decoder.decode_block_set(block_set)?;
-            println!(
-                "TOW {} WNc {} antenna {}: {} satellites, {} measurements",
-                epoch.tow_ms(),
-                epoch.wnc(),
-                epoch.antenna_id,
-                epoch.num_satellites(),
-                epoch.num_measurements()
-            );
-
-            for satellite in epoch.satellites.iter().take(4) {
-                let signal_summary = satellite
-                    .measurements
-                    .iter()
-                    .map(|meas| match meas.cn0_dbhz() {
-                        Some(cn0) => format!("{}:{cn0:.2}dB-Hz", meas.signal_type),
-                        None => meas.signal_type.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                println!("  {}  {}", satellite.sat_id, signal_summary);
+    set: Meas3BlockSet,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    match decoder.decode_reusing(&set) {
+        Err(err) => eprintln!(
+            "Skipping epoch {:?} at {:?} ms ({err})",
+            set.wnc(),
+            set.tow_ms()
+        ),
+        Ok(epoch) => {
+            for sat in &epoch.satellites {
+                for m in &sat.measurements {
+                    writeln!(
+                        out,
+                        "{},{},{},{},{},{},{},{},{},{}",
+                        epoch.wnc(),
+                        epoch.tow_ms(),
+                        epoch.antenna_id,
+                        sat.sat_id,
+                        m.signal_type,
+                        Field(m.pseudorange_m()),
+                        Field(m.carrier_phase_cycles()),
+                        Field(m.doppler_hz()),
+                        Field(m.cn0_dbhz()),
+                        Field(m.lock_time_ms())
+                    )?;
+                }
             }
         }
     }
-
-    bundles.clear();
     Ok(())
 }

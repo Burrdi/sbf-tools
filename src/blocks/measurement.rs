@@ -5,9 +5,8 @@ use crate::header::SbfHeader;
 use crate::types::{SatelliteId, SignalType};
 use std::collections::HashSet;
 
-use super::block_ids;
 use super::dnu::{u16_or_none, u8_or_none, I32_DNU, U16_DNU};
-use super::SbfBlockParse;
+use super::DecodeFields;
 
 // ============================================================================
 // MeasEpoch Type1 Sub-block (raw)
@@ -15,6 +14,7 @@ use super::SbfBlockParse;
 
 /// Raw Type1 sub-block data from MeasEpoch
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MeasEpochType1Raw {
     pub rx_channel: u8,
     pub signal_type: u8,
@@ -52,6 +52,7 @@ impl MeasEpochType1Raw {
 /// Type2 measurements inherit their receiver channel and satellite from the
 /// preceding Type1 sub-block.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MeasEpochType2Raw {
     pub signal_type: u8,
     pub lock_time: u8,
@@ -88,6 +89,7 @@ impl MeasEpochType2Raw {
 
 /// Original SBF sub-block from which a processed measurement was decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MeasEpochMeasurementRaw {
     Type1(MeasEpochType1Raw),
     Type2(MeasEpochType2Raw),
@@ -99,6 +101,7 @@ pub enum MeasEpochMeasurementRaw {
 
 /// Processed satellite measurement from MeasEpoch
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SatelliteMeasurement {
     /// Satellite ID
     pub sat_id: SatelliteId,
@@ -269,7 +272,7 @@ impl SatelliteMeasurement {
     }
 }
 
-const SPEED_OF_LIGHT_M_S: f64 = 299_792_458.0;
+pub(super) const SPEED_OF_LIGHT_M_S: f64 = 299_792_458.0;
 
 fn sign_extend(value: u8, bits: u32) -> i8 {
     let shift = 8 - bits;
@@ -287,15 +290,20 @@ fn signal_number(type_field: u8, obs_info: u8) -> u8 {
 
 fn glonass_frequency_number(signal_number: u8, obs_info: u8) -> Option<i8> {
     if (8..=11).contains(&signal_number) {
-        let field = obs_info >> 3;
-        // Supported PolaRx5S FDMA slots: k = -7..=6. Field zero is DNU.
-        (1..=14).contains(&field).then_some(field as i8 - 8)
+        glonass_channel(obs_info >> 3)
     } else {
         None
     }
 }
 
-fn carrier_frequency_hz(
+/// Both observation formats store the FDMA channel biased by 8.
+/// Zero and values above 14 do not identify a usable channel.
+pub(super) fn glonass_channel(field: u8) -> Option<i8> {
+    (1..=14).contains(&field).then(|| field as i8 - 8)
+}
+
+#[inline]
+pub(super) fn carrier_frequency_hz(
     signal_type: SignalType,
     glonass_frequency_number: Option<i8>,
 ) -> Option<f64> {
@@ -312,11 +320,11 @@ fn carrier_frequency_hz(
         B1I => 1_561.098e6,
         B3I => 1_268.52e6,
         G1CA | G1P => {
-            let frequency_number = glonass_frequency_number?;
+            let frequency_number = glonass_frequency_number.filter(|k| (-7..=6).contains(k))?;
             1_602.0e6 + frequency_number as f64 * 562_500.0
         }
         G2CA | G2P => {
-            let frequency_number = glonass_frequency_number?;
+            let frequency_number = glonass_frequency_number.filter(|k| (-7..=6).contains(k))?;
             1_246.0e6 + frequency_number as f64 * 437_500.0
         }
         G3 => 1_202.025e6,
@@ -388,6 +396,7 @@ fn type2_doppler_hz(
 ///
 /// Contains satellite measurements including code, carrier, Doppler, and CN0.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MeasEpochBlock {
     /// Time of week in milliseconds
     tow_ms: u32,
@@ -443,11 +452,55 @@ impl MeasEpochBlock {
     /// Count distinct satellites, not Type1 records or signals.
     /// Use [`Self::n1`] for the raw Type1 count or [`Self::num_measurements`] for signals.
     pub fn num_satellites(&self) -> usize {
-        self.measurements
-            .iter()
-            .map(|measurement| &measurement.sat_id)
-            .collect::<HashSet<_>>()
-            .len()
+        let mut seen = [0u64; 4];
+        for measurement in &self.measurements {
+            let id = measurement.sat_id.to_svid() as usize;
+            if id == 0 || SatelliteId::from_svid(id as u8).as_ref() != Some(&measurement.sat_id) {
+                // The public list can also contain caller-defined satellites.
+                return self
+                    .measurements
+                    .iter()
+                    .map(|m| &m.sat_id)
+                    .collect::<HashSet<_>>()
+                    .len();
+            }
+            seen[id / 64] |= 1 << (id % 64);
+        }
+        seen.iter().map(|n| n.count_ones() as usize).sum()
+    }
+
+    /// Match the entire epoch in measurement order. The index stores only
+    /// channels for this epoch, with the first matching duplicate taking priority.
+    pub fn measurements_with_extra<'a>(
+        &'a self,
+        extra: Option<&'a MeasExtraBlock>,
+    ) -> impl ExactSizeIterator<Item = (&'a SatelliteMeasurement, Option<&'a MeasExtraChannel>)> + 'a
+    {
+        let channels = extra
+            .filter(|e| {
+                !self.is_scrambled()
+                    && self.epoch_key().is_some()
+                    && self.epoch_key() == e.epoch_key()
+            })
+            .map_or(&[][..], |e| e.channels.as_slice());
+        let mut heads = [usize::MAX; 256];
+        let mut next = smallvec::SmallVec::<[usize; 128]>::with_capacity(channels.len());
+        next.resize(channels.len(), usize::MAX);
+        for (idx, ch) in channels.iter().enumerate().rev() {
+            let head = &mut heads[ch.rx_channel as usize];
+            next[idx] = *head;
+            *head = idx;
+        }
+        self.measurements.iter().map(move |m| {
+            let mut idx = heads[m.rx_channel as usize];
+            while let Some(ch) = channels.get(idx) {
+                if ch.matches_measurement(m) {
+                    return (m, Some(ch));
+                }
+                idx = next[idx];
+            }
+            (m, None)
+        })
     }
 
     /// Get total number of signal measurements, including Type2 signals.
@@ -496,28 +549,17 @@ fn epoch_key(wnc: u16, tow_ms: u32) -> Option<(u16, u32)> {
     (wnc != u16::MAX && tow_ms != u32::MAX).then_some((wnc, tow_ms))
 }
 
-impl SbfBlockParse for MeasEpochBlock {
-    const BLOCK_ID: u16 = block_ids::MEAS_EPOCH;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        let full_len = header.length as usize;
-        if data.len() < full_len - 2 {
-            // -2 for sync bytes not in data
-            return Err(SbfError::IncompleteBlock {
-                needed: full_len,
-                have: data.len() + 2,
-            });
-        }
-
+impl DecodeFields for MeasEpochBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         // MeasEpoch structure (offsets from data start, which is after sync):
         // 0-1: CRC, 2-3: ID, 4-5: Length
         // 6-9: TOW, 10-11: WNc
         // 12: N1, 13: SB1Length, 14: SB2Length
-        // 15: CommonFlags, 16: CumClkJumps
-        // 17: Reserved (Rev 1+)
-        // Type1 sub-blocks start at offset 17 (Rev 0) or 18 (Rev 1+)
+        // 15: CommonFlags, 16: CumClkJumps (reserved in revision 0)
+        // 17: Reserved
+        // Both revisions contain a six-byte epoch prefix before the records.
 
-        if data.len() < 17 {
+        if data.len() < 18 {
             return Err(SbfError::ParseError("MeasEpoch too short".into()));
         }
 
@@ -525,7 +567,7 @@ impl SbfBlockParse for MeasEpochBlock {
         let sb1_length = data[13];
         let sb2_length = data[14];
         let common_flags = data[15];
-        let cum_clk_jumps = data[16];
+        let cum_clk_jumps = if header.block_rev == 0 { 0 } else { data[16] };
 
         if common_flags & 0x80 != 0 {
             return Ok(Self {
@@ -550,13 +592,19 @@ impl SbfBlockParse for MeasEpochBlock {
         let sb1_length_usize = sb1_length as usize;
         let sb2_length_usize = sb2_length as usize;
 
-        // Type1 sub-blocks start at offset 17 (Rev 0) or 18 (Rev 1+)
-        let mut offset = 17;
-        if header.block_rev >= 1 {
-            offset += 1; // Reserved byte in Rev 1+
-        }
+        // Both revisions contain a six-byte epoch prefix before the records.
+        let mut offset = 18;
 
-        let mut measurements = Vec::new();
+        // The Type1 count and both strides are known before walking the records.
+        let available = data.len() - offset;
+        let first_bytes = n1 as usize * sb1_length_usize;
+        if first_bytes > available {
+            return Err(SbfError::ParseError(
+                "MeasEpoch SB1 exceeds block length".into(),
+            ));
+        }
+        let extra_count = (available - first_bytes) / sb2_length_usize.max(12);
+        let mut measurements = Vec::with_capacity(n1 as usize + extra_count);
 
         for _ in 0..n1 {
             if offset + sb1_length_usize > data.len() {
@@ -731,6 +779,7 @@ impl SbfBlockParse for MeasEpochBlock {
 
 /// MeasExtra channel information
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MeasExtraChannel {
     /// Receiver channel
     pub rx_channel: u8,
@@ -863,6 +912,7 @@ impl MeasExtraChannel {
 ///
 /// Additional measurement data such as multipath corrections and variances.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MeasExtraBlock {
     /// Time of week in milliseconds
     tow_ms: u32,
@@ -894,9 +944,14 @@ impl MeasExtraBlock {
         self.wnc
     }
 
-    /// Doppler variance factor
+    /// Raw Doppler variance factor, including any unavailable value.
     pub fn doppler_var_factor(&self) -> f32 {
         self.doppler_var_factor
+    }
+
+    /// Doppler variance factor when present and finite.
+    pub fn doppler_var_factor_opt(&self) -> Option<f32> {
+        super::dnu::f32_or_none(self.doppler_var_factor)
     }
 
     /// Number of channels
@@ -905,10 +960,44 @@ impl MeasExtraBlock {
     }
 }
 
-impl SbfBlockParse for MeasExtraBlock {
-    const BLOCK_ID: u16 = block_ids::MEAS_EXTRA;
+impl MeasExtraChannel {
+    // The caller verifies the minimum stride for this revision. Additional
+    // bytes extend each row and must not shift the next channel.
+    #[inline]
+    fn from_row(row: &[u8], revision: u8) -> Self {
+        let compact = revision == 0 && row.len() == 14;
+        let signal_type_raw = row[1];
+        let misc_raw = (revision >= 3).then(|| row[15]);
+        let signal_number = match misc_raw {
+            Some(misc) => signal_number(signal_type_raw, misc),
+            None => signal_type_raw & 0x1f,
+        };
+        Self {
+            rx_channel: row[0],
+            signal_type: SignalType::from_signal_number(signal_number),
+            signal_type_raw,
+            signal_number,
+            mp_correction_raw: i16::from_le_bytes([row[2], row[3]]),
+            smoothing_correction_raw: i16::from_le_bytes([row[4], row[5]]),
+            code_var_raw: u16::from_le_bytes([row[6], row[7]]),
+            carrier_var_raw: u16::from_le_bytes([row[8], row[9]]),
+            lock_time_raw: u16::from_le_bytes([row[10], row[11]]),
+            cum_loss_cont: if revision >= 1 || compact { row[12] } else { 0 },
+            car_mp_correction_raw: (revision >= 1).then(|| row[13] as i8),
+            info: if revision >= 2 {
+                row[14]
+            } else if compact {
+                row[13]
+            } else {
+                0
+            },
+            misc_raw,
+        }
+    }
+}
 
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for MeasExtraBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 18 {
             return Err(SbfError::ParseError("MeasExtra too short".into()));
         }
@@ -920,92 +1009,43 @@ impl SbfBlockParse for MeasExtraBlock {
         let n = data[12];
         let sb_length = data[13];
 
-        if sb_length < 14 {
+        let revision = header.block_rev;
+        let required = match revision {
+            0 => 12,
+            1 => 14,
+            2 => 15,
+            _ => 16,
+        };
+        if sb_length < required || sb_length == 13 {
             return Err(SbfError::ParseError("MeasExtra SBLength too small".into()));
         }
-
         let doppler_var_factor = f32::from_le_bytes(data[14..18].try_into().unwrap());
-
-        let sb_length_usize = sb_length as usize;
-        // N is modulo 256. Recover its high bits using the full on-wire Length
-        // (including both sync bytes), as specified in the MeasExtra layout.
-        let wire_len = usize::from(header.length);
-        if wire_len != data.len() + 2 || wire_len % 4 != 0 {
+        if header.length & 3 != 0 {
             return Err(SbfError::ParseError(
                 "MeasExtra wire length mismatch".into(),
             ));
         }
-        let raw_count = usize::from(n);
-        let extra_count = (wire_len / sb_length_usize)
-            .checked_sub(raw_count)
-            .ok_or_else(|| SbfError::ParseError("MeasExtra count exceeds block length".into()))?;
-        let count = raw_count + (extra_count / 256) * 256;
-        let end = 18 + count * sb_length_usize;
-        if end > data.len() || data.len() - end > 3 {
+
+        // N is modulo 256. Every stride is larger than the three possible
+        // padding bytes, so the number of whole rows determines the high bits.
+        let body = &data[18..];
+        let rows = body.chunks_exact(usize::from(sb_length));
+        if rows.len() as u8 != n || rows.remainder().len() > 3 {
             return Err(SbfError::ParseError(
                 "MeasExtra count/stride mismatch".into(),
             ));
         }
-        let mut channels = Vec::with_capacity(count);
-        let mut offset = 18;
-
-        for _ in 0..count {
-            if offset + sb_length_usize > data.len() {
-                return Err(SbfError::ParseError(
-                    "MeasExtra sub-block exceeds block length".into(),
-                ));
-            }
-
-            let rx_channel = data[offset];
-            let signal_type_raw = data[offset + 1];
-            let mp_correction_raw = i16::from_le_bytes([data[offset + 2], data[offset + 3]]);
-            let smoothing_correction_raw = i16::from_le_bytes([data[offset + 4], data[offset + 5]]);
-            let code_var_raw = u16::from_le_bytes([data[offset + 6], data[offset + 7]]);
-            let carrier_var_raw = u16::from_le_bytes([data[offset + 8], data[offset + 9]]);
-            let lock_time_raw = u16::from_le_bytes([data[offset + 10], data[offset + 11]]);
-            let cum_loss_cont = data[offset + 12];
-            let (car_mp_correction_raw, info, misc_raw) = if sb_length_usize >= 16 {
-                // Rev 3+ layout includes CarMPCorr, Info, and Misc.
-                (
-                    Some(data[offset + 13] as i8),
-                    data[offset + 14],
-                    Some(data[offset + 15]),
-                )
-            } else if sb_length_usize >= 15 {
-                // Intermediate layout includes CarMPCorr and Info.
-                (Some(data[offset + 13] as i8), data[offset + 14], None)
-            } else {
-                // Legacy layout has Info directly after CumLossCont.
-                (None, data[offset + 13], None)
-            };
-
-            let sig_idx_lo = signal_type_raw & 0x1F;
-            let signal_number = if sig_idx_lo == 31 {
-                misc_raw
-                    .map(|misc| 32 + ((misc >> 3) & 0x1F))
-                    .unwrap_or(sig_idx_lo)
-            } else {
-                sig_idx_lo
-            };
-
-            channels.push(MeasExtraChannel {
-                rx_channel,
-                signal_type: SignalType::from_signal_number(signal_number),
-                signal_type_raw,
-                signal_number,
-                mp_correction_raw,
-                smoothing_correction_raw,
-                code_var_raw,
-                carrier_var_raw,
-                lock_time_raw,
-                cum_loss_cont,
-                car_mp_correction_raw,
-                info,
-                misc_raw,
-            });
-
-            offset += sb_length_usize;
-        }
+        let channels = if revision >= 3 && sb_length == 16 {
+            // A fixed stride lets the compiler remove all per-field bounds checks.
+            body.as_chunks::<16>()
+                .0
+                .iter()
+                .map(|row| MeasExtraChannel::from_row(row, 3))
+                .collect()
+        } else {
+            rows.map(|row| MeasExtraChannel::from_row(row, revision))
+                .collect()
+        };
 
         Ok(Self {
             tow_ms: header.tow_ms,
@@ -1024,6 +1064,7 @@ impl SbfBlockParse for MeasExtraBlock {
 
 /// IQ correlation channel sub-block
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IqCorrChannel {
     pub rx_channel: u8,
     pub signal_type: u8,
@@ -1038,10 +1079,14 @@ pub struct IqCorrChannel {
 ///
 /// Signal-quality metrics from I/Q correlation.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IqCorrBlock {
     tow_ms: u32,
     wnc: u16,
     pub n: u8,
+    /// Upper byte of the number of channels.
+    pub n_msb: u8,
+    pub nc: u8,
     pub sb_length: u8,
     /// Correlation duration in ms
     pub corr_duration: u8,
@@ -1064,12 +1109,10 @@ impl IqCorrBlock {
     }
 }
 
-impl SbfBlockParse for IqCorrBlock {
-    const BLOCK_ID: u16 = block_ids::IQ_CORR;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
-        // Header: N, SBLength, CorrDuration, CumClkJumps = 4 bytes at offset 12
-        const MIN_HEADER: usize = 16;
+impl DecodeFields for IqCorrBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+        // N_MSB and Nc precede the first channel in both revisions.
+        const MIN_HEADER: usize = 18;
         if data.len() < MIN_HEADER {
             return Err(SbfError::ParseError("IQCorr too short".into()));
         }
@@ -1077,17 +1120,26 @@ impl SbfBlockParse for IqCorrBlock {
         let n = data[12];
         let sb_length = data[13];
         let corr_duration = data[14];
-        let cum_clk_jumps = data[15] as i8;
+        let cum_clk_jumps = if header.block_rev >= 1 {
+            data[15] as i8
+        } else {
+            0
+        };
 
         if sb_length < 8 {
             return Err(SbfError::ParseError("IQCorr SBLength too small".into()));
         }
 
         let sb_length_usize = sb_length as usize;
-        let mut channels = Vec::new();
-        let mut offset = 16;
-
-        for _ in 0..n {
+        let count = usize::from(n) | (usize::from(data[16]) << 8);
+        if count > (data.len() - MIN_HEADER) / sb_length_usize {
+            return Err(SbfError::ParseError(
+                "IQCorr count exceeds available channel data".into(),
+            ));
+        }
+        let mut channels = Vec::with_capacity(count);
+        let mut offset = MIN_HEADER;
+        for _ in 0..count {
             if offset + sb_length_usize > data.len() {
                 return Err(SbfError::ParseError(
                     "IQCorr sub-block exceeds block length".into(),
@@ -1101,7 +1153,11 @@ impl SbfBlockParse for IqCorrBlock {
                 corr_iq_msb: data[offset + 3],
                 corr_i_lsb: data[offset + 4],
                 corr_q_lsb: data[offset + 5],
-                carrier_phase_lsb: u16::from_le_bytes([data[offset + 6], data[offset + 7]]),
+                carrier_phase_lsb: if header.block_rev >= 1 {
+                    u16::from_le_bytes([data[offset + 6], data[offset + 7]])
+                } else {
+                    0
+                },
             });
 
             offset += sb_length_usize;
@@ -1113,6 +1169,8 @@ impl SbfBlockParse for IqCorrBlock {
             n,
             sb_length,
             corr_duration,
+            n_msb: data[16],
+            nc: data[17],
             cum_clk_jumps,
             channels,
         })
@@ -1127,6 +1185,7 @@ impl SbfBlockParse for IqCorrBlock {
 ///
 /// Marker indicating end of measurement blocks for current epoch.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EndOfMeasBlock {
     tow_ms: u32,
     wnc: u16,
@@ -1144,10 +1203,8 @@ impl EndOfMeasBlock {
     }
 }
 
-impl SbfBlockParse for EndOfMeasBlock {
-    const BLOCK_ID: u16 = block_ids::END_OF_MEAS;
-
-    fn parse(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
+impl DecodeFields for EndOfMeasBlock {
+    fn decode_fields(header: &SbfHeader, data: &[u8]) -> SbfResult<Self> {
         if data.len() < 12 {
             return Err(SbfError::ParseError("EndOfMeas too short".into()));
         }
@@ -1162,8 +1219,10 @@ impl SbfBlockParse for EndOfMeasBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_ids;
     use crate::header::SbfHeader;
     use crate::types::Constellation;
+    use crate::SbfBlockParse;
 
     fn test_measurement(
         signal_type: SignalType,
@@ -1439,11 +1498,26 @@ mod tests {
             .matching_extra_channel(&extra, &epoch.measurements[0])
             .is_some());
 
+        // Duplicate keys must select the same record as the single lookup.
+        extra.channels.push(extra.channels[0].clone());
+        let (m, matched) = epoch.measurements_with_extra(Some(&extra)).next().unwrap();
+        assert!(std::ptr::eq(
+            matched.unwrap(),
+            epoch.matching_extra_channel(&extra, m).unwrap()
+        ));
+        assert!(std::ptr::eq(matched.unwrap(), &extra.channels[0]));
+        assert!(epoch
+            .measurements_with_extra(None)
+            .all(|(_, c)| c.is_none()));
+
         for (wnc, tow_ms) in [(2400, u32::MAX), (u16::MAX, 10_000), (u16::MAX, u32::MAX)] {
             epoch.wnc = wnc;
             epoch.tow_ms = tow_ms;
             extra.wnc = wnc;
             extra.tow_ms = tow_ms;
+            assert!(epoch
+                .measurements_with_extra(Some(&extra))
+                .all(|(_, c)| c.is_none()));
             assert!(epoch
                 .matching_extra_channel(&extra, &epoch.measurements[0])
                 .is_none());
@@ -1586,18 +1660,18 @@ mod tests {
         data[13] = 8; // SBLength
         data[14] = 20; // CorrDuration 20ms
         data[15] = 0; // CumClkJumps
-        data[16] = 2; // RxChannel
-        data[17] = 0; // Type
-        data[18] = 7; // SVID
-        data[19] = 10; // CorrIQ_MSB
-        data[20] = 5; // CorrI_LSB
-        data[21] = 3; // CorrQ_LSB
-        data[22..24].copy_from_slice(&1000u16.to_le_bytes()); // CarrierPhaseLSB
+        data[18] = 2; // RxChannel
+        data[19] = 0; // Type
+        data[20] = 7; // SVID
+        data[21] = 10; // CorrIQ_MSB
+        data[22] = 5; // CorrI_LSB
+        data[23] = 3; // CorrQ_LSB
+        data[24..26].copy_from_slice(&1000u16.to_le_bytes()); // CarrierPhaseLSB
 
         let header = SbfHeader {
             crc: 0,
             block_id: block_ids::IQ_CORR,
-            block_rev: 0,
+            block_rev: 1,
             length: 32,
             tow_ms: 5000,
             wnc: 2100,
@@ -1674,6 +1748,42 @@ mod tests {
         assert_eq!(ch.car_mp_correction_raw(), None);
         assert_eq!(ch.info, 0xA5);
         assert_eq!(ch.misc_raw(), None);
+    }
+
+    #[test]
+    fn meas_extra_honors_revision_and_stride_independently() {
+        for (revision, stride) in [
+            (0, 12),
+            (0, 16),
+            (1, 14),
+            (1, 16),
+            (2, 15),
+            (2, 16),
+            (3, 16),
+            (3, 20),
+        ] {
+            let mut data = vec![0u8; (20usize + stride).next_multiple_of(4) - 2];
+            data[12] = 1;
+            data[13] = stride as u8;
+            data[18..18 + stride].fill(0xa5);
+            let mut header = SbfHeader {
+                crc: 0,
+                block_id: block_ids::MEAS_EXTRA,
+                block_rev: revision,
+                length: (data.len() + 2) as u16,
+                tow_ms: 100,
+                wnc: 2400,
+            };
+            let parsed = MeasExtraBlock::parse(&header, &data).unwrap();
+            let ch = &parsed.channels[0];
+            assert_eq!(ch.car_mp_correction_raw.is_some(), revision >= 1);
+            assert_eq!(ch.info != 0, revision >= 2);
+            assert_eq!(ch.misc_raw.is_some(), revision >= 3);
+            if stride < 16 {
+                header.block_rev = 3;
+                assert!(MeasExtraBlock::parse(&header, &data).is_err());
+            }
+        }
     }
 
     #[test]

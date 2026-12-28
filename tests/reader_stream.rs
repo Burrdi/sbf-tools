@@ -1,6 +1,8 @@
 use std::io::{self, Cursor, Read};
 
-use sbf_tools::{block_ids, calculate_block_crc, SbfBlock, SbfError, SbfHeader, SbfReadExt};
+use sbf_tools::{
+    block_ids, calculate_block_crc, SbfBlock, SbfError, SbfHeader, SbfReadExt, SbfReader,
+};
 
 const UNKNOWN_BLOCK_ID: u16 = 8190;
 const TEST_WNC: u16 = 2200;
@@ -196,7 +198,7 @@ fn reader_reports_incomplete_final_block() {
     let SbfError::IncompleteBlock { needed, have } = err else {
         panic!("expected IncompleteBlock");
     };
-    assert_eq!(needed, 8);
+    assert_eq!(needed, 16);
     assert!(have >= 2);
 }
 
@@ -381,4 +383,202 @@ fn reader_skips_bounded_garbage_with_no_sync() {
     let stats = reader.stats();
     assert_eq!(stats.blocks_parsed, 1);
     assert_eq!(stats.bytes_skipped, GARBAGE as u64);
+}
+
+#[test]
+fn invalid_length_cannot_hide_the_next_frame() {
+    let mut data = vec![0x24, 0x40, 0, 0, 1, 0, 255, 255];
+    data.extend(build_block(block_ids::END_OF_MEAS, 0, 77, TEST_WNC, &[]));
+    for size in [1, 4, 8, 64] {
+        let mut r = SbfReader::with_capacity(ChunkedReader::new(data.clone(), size), size);
+        assert!(matches!(r.next(), Some(Ok(SbfBlock::EndOfMeas(_)))));
+        assert_eq!(r.stats().bytes_skipped, 8);
+        assert_eq!(r.stats().parse_errors, 1);
+        assert!(r.next().is_none());
+    }
+}
+
+#[test]
+fn iterator_reports_truncation_once_and_explicit_reads_can_resume() {
+    let block = build_block(block_ids::END_OF_MEAS, 0, 10, TEST_WNC, &[]);
+    let mut r = FlakyReader::new(vec![
+        Ok(block[..9].to_vec()),
+        Ok(vec![]),
+        Ok(block[9..].to_vec()),
+    ])
+    .sbf_blocks();
+    assert!(matches!(
+        r.next(),
+        Some(Err(SbfError::IncompleteBlock {
+            needed: 16,
+            have: 9
+        }))
+    ));
+    assert!(r.next().is_none());
+    assert!(matches!(r.read_block(), Ok(Some(SbfBlock::EndOfMeas(_)))));
+}
+
+#[test]
+fn malformed_channel_count_is_not_a_partial_success() {
+    let block = build_block(
+        block_ids::CHANNEL_STATUS,
+        0,
+        1,
+        TEST_WNC,
+        &[1, 12, 8, 0, 0, 0],
+    );
+    assert!(matches!(
+        SbfBlock::parse(&block),
+        Err(SbfError::ParseError(_))
+    ));
+}
+
+#[test]
+fn slice_stream_and_parallel_recover_in_wire_order() {
+    let good = build_block(block_ids::END_OF_MEAS, 0, 10, TEST_WNC, &[]);
+    let bad = with_bad_crc(good.clone());
+    let typed_error = build_block(block_ids::GPS_NAV, 0, 0, TEST_WNC, &[]);
+    let unknown = build_block(UNKNOWN_BLOCK_ID, 7, 12, TEST_WNC, &[0, 255, 36, 64, 0, 3]);
+    let pieces: [&[u8]; 7] = [
+        &[0, 0, 36],
+        &good,
+        &bad,
+        &typed_error,
+        &unknown,
+        &good,
+        &good[..9],
+    ];
+    let input = pieces.concat();
+    let describe =
+        |item: Result<SbfBlock, SbfError>| item.map(|b| b.block_id()).map_err(|e| e.to_string());
+    let mut reader = SbfReader::new(input.as_slice());
+    let expected: Vec<_> = reader.by_ref().map(describe).collect();
+    assert_eq!(expected.len(), 5);
+    for width in [1, 2, 3, 7, 8, 9, 13, 15, 31, 53, 97, 128] {
+        let mut chunks = SbfReader::with_capacity(ChunkedReader::new(input.clone(), width), width);
+        assert_eq!(chunks.by_ref().map(describe).collect::<Vec<_>>(), expected);
+        assert_eq!(chunks.stats().crc_errors, 1);
+        assert_eq!(chunks.stats().parse_errors, 1);
+        assert_eq!(chunks.stats().bytes_skipped, reader.stats().bytes_skipped);
+    }
+    let mut frames = sbf_tools::SbfSliceReader::new(&input);
+    let from_slice: Vec<_> = frames
+        .by_ref()
+        .map(|res| describe(res.and_then(|f| f.decode())))
+        .collect();
+    assert_eq!(from_slice, expected);
+    assert_eq!(frames.stats().crc_errors, 1);
+    assert_eq!(frames.stats().bytes_read, input.len() as u64);
+    #[cfg(feature = "parallel")]
+    {
+        let mut actual = Vec::new();
+        let stats = sbf_tools::decode_parallel(&input, |v| actual.push(describe(v)));
+        assert_eq!(expected, actual);
+        assert_eq!(stats.parse_errors, reader.stats().parse_errors);
+        assert_eq!(stats.crc_errors, reader.stats().crc_errors);
+        assert_eq!(stats.bytes_skipped, reader.stats().bytes_skipped);
+    }
+}
+
+#[test]
+fn interrupted_reads_do_not_grow_the_stack() {
+    let mut interruptions: Vec<_> = (0..50_000)
+        .map(|_| Err(io::Error::from(io::ErrorKind::Interrupted)))
+        .collect();
+    let block = build_block(UNKNOWN_BLOCK_ID, 6, 42, TEST_WNC, &[1, 2, 3, 4]);
+    interruptions.push(Ok(block.clone()));
+    let mut r = FlakyReader::new(interruptions).sbf_blocks();
+    let frame = r.read_frame().unwrap().unwrap();
+    assert_eq!(frame.bytes(), block);
+    assert_eq!(frame.payload(), &block[8..]);
+    assert_eq!(frame.header().block_rev, 6);
+    assert_eq!(
+        frame.decode().unwrap().unsupported_payload(),
+        Some(&block[8..])
+    );
+}
+
+#[test]
+fn maximum_length_and_embedded_sync_survive_small_reads() {
+    let frame = build_block(UNKNOWN_BLOCK_ID, 3, 42, TEST_WNC, &[36, 64].repeat(32759));
+    assert_eq!(frame.len(), 65532);
+    let mut r = SbfReader::with_capacity(ChunkedReader::new(frame.clone(), 37), 0);
+    assert_eq!(r.read_frame().unwrap().unwrap().bytes(), frame);
+    assert!(r.read_frame().unwrap().is_none());
+    assert_eq!(r.stats().bytes_skipped, 0);
+}
+
+#[test]
+fn arbitrary_chunks_and_corruption_have_consistent_boundaries() {
+    let mut seed = 123456789u32;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..160 {
+        let mut input = Vec::new();
+        for _ in 0..12 {
+            for _ in 0..random() % 8 {
+                input.push(random() as u8);
+            }
+            let mut frame = build_block(
+                UNKNOWN_BLOCK_ID,
+                (random() % 8) as u8,
+                random(),
+                TEST_WNC,
+                &vec![0x24; random() as usize % 251],
+            );
+            if random() % 3 == 0 {
+                frame[3] ^= 1;
+            }
+            input.extend(frame);
+        }
+        input.truncate(input.len() - random() as usize % 27);
+        let expected: Vec<_> = sbf_tools::SbfSliceReader::new(&input)
+            .map(|f| f.map(|f| f.bytes().to_vec()).map_err(|e| e.to_string()))
+            .collect();
+        let mut reader = SbfReader::with_capacity(
+            ChunkedReader::new(input, 1 + random() as usize % 40),
+            1 + random() as usize % 64,
+        );
+        for item in expected {
+            assert_eq!(
+                reader
+                    .read_frame()
+                    .map(|f| f.unwrap().bytes().to_vec())
+                    .map_err(|e| e.to_string()),
+                item
+            );
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_reader_recovers_after_a_corrupt_run_and_embedded_boundary() {
+    let good = build_block(block_ids::END_OF_MEAS, 0, 10, TEST_WNC, &[]);
+    let bad = with_bad_crc(good.clone());
+    let mut input = bad.repeat(4500);
+    input.extend(with_bad_crc(build_block(
+        UNKNOWN_BLOCK_ID,
+        2,
+        1,
+        TEST_WNC,
+        &good,
+    )));
+    input.extend(&good);
+    let mut stream = SbfReader::new(input.as_slice());
+    let expected = stream
+        .by_ref()
+        .map(|b| b.unwrap().block_id())
+        .collect::<Vec<_>>();
+    let mut actual = Vec::new();
+    let stats = sbf_tools::decode_parallel(&input, |b| actual.push(b.unwrap().block_id()));
+    assert_eq!(actual, expected);
+    assert_eq!(stats.blocks_parsed, 2);
+    assert_eq!(stats.crc_errors, 4501);
+    assert_eq!(stats.bytes_skipped, stream.stats().bytes_skipped);
+    assert_eq!(stats.parse_errors, stream.stats().parse_errors);
 }

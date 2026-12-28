@@ -1,2 +1,6 @@
 /target
 Cargo.lock
+/tools/measure/target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
